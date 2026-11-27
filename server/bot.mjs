@@ -1045,11 +1045,11 @@ async function sendTgVideoByUrl(chatId, videoUrl, caption, replyMarkup = null) {
     if (replyMarkup) {
       payload.reply_markup = replyMarkup;
     }
-    // No timeout signal -> allows multi-hour / large files unlimited time to process
     const res = await fetch(`${TELEGRAM_API}/sendVideo`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload)
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(25000)
     });
     return await res.json();
   } catch (err) {
@@ -1979,16 +1979,31 @@ setInterval(() => {
 
 async function expandShortUrl(rawUrl) {
   try {
-    const res = await fetch(rawUrl, {
-      method: "GET",
+    const headRes = await fetch(rawUrl, {
+      method: "HEAD",
       redirect: "follow",
       headers: {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
       },
-      signal: AbortSignal.timeout(6000)
+      signal: AbortSignal.timeout(2500)
     });
-    if (res.url && res.url !== rawUrl && res.url.startsWith("http")) {
-      return res.url;
+    if (headRes.url && headRes.url !== rawUrl && headRes.url.startsWith("http")) {
+      return headRes.url;
+    }
+  } catch (_) {}
+
+  try {
+    const manRes = await fetch(rawUrl, {
+      method: "GET",
+      redirect: "manual",
+      headers: {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+      },
+      signal: AbortSignal.timeout(2500)
+    });
+    const loc = manRes.headers.get("location");
+    if (loc && loc.startsWith("http")) {
+      return loc;
     }
   } catch (_) {}
   return rawUrl;
@@ -1998,7 +2013,7 @@ async function getTikTokOEmbed(targetUrl) {
   try {
     const res = await fetch(`https://www.tiktok.com/oembed?url=${encodeURIComponent(targetUrl)}`, {
       headers: { "User-Agent": "Mozilla/5.0" },
-      signal: AbortSignal.timeout(4000)
+      signal: AbortSignal.timeout(2500)
     });
     if (res.ok) {
       const data = await res.json();
@@ -2012,173 +2027,192 @@ async function getTikTokOEmbed(targetUrl) {
   return null;
 }
 
+async function resolveTikTokViaCobalt(tUrl) {
+  const cobaltHosts = [
+    "https://cobalt-latest-a04h.onrender.com",
+    "https://omnistream-api.alexraselchodhury.workers.dev",
+    "https://cobalt-kh9d.onrender.com"
+  ];
+  return await Promise.any(cobaltHosts.map(async (host) => {
+    const res = await fetch(host, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "User-Agent": "Mozilla/5.0"
+      },
+      body: JSON.stringify({
+        url: tUrl,
+        videoQuality: "720",
+        downloadMode: "auto"
+      }),
+      signal: AbortSignal.timeout(5500)
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    if (data && (data.status === "tunnel" || data.status === "redirect" || data.status === "stream") && data.url) {
+      console.log(`[TIKTOK] Fast Cobalt Success via ${host}`);
+      return {
+        type: "TikTok",
+        title: data.filename?.replace(/\.[^/.]+$/, "") || "TikTok Video",
+        author: "TikTok Creator",
+        cover: null,
+        videoUrl: data.url,
+        directStream: true
+      };
+    }
+    throw new Error("No stream URL");
+  }));
+}
+
+async function resolveTikTokViaTikWM(tUrl, endpoint = "https://www.tikwm.com/api/") {
+  const res = await fetch(`${endpoint}?url=${encodeURIComponent(tUrl)}&hd=1`, {
+    headers: {
+      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
+      "Accept": "application/json, text/plain, */*"
+    },
+    signal: AbortSignal.timeout(4500)
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const json = await res.json();
+  if (json.code === 0 && json.data) {
+    const data = json.data;
+    let playUrl = data.hdplay || data.play || data.wmplay;
+    if (playUrl && typeof playUrl === "string" && playUrl.startsWith("/")) {
+      playUrl = "https://www.tikwm.com" + playUrl;
+    }
+    let musicUrl = data.music || data.music_info?.play || null;
+    if (musicUrl && typeof musicUrl === "string" && musicUrl.startsWith("/")) {
+      musicUrl = "https://www.tikwm.com" + musicUrl;
+    }
+    if (playUrl) {
+      console.log(`[TIKTOK] Fast TikWM Success via ${endpoint} (hasAudioUrl=${Boolean(musicUrl)})`);
+      return {
+        type: "TikTok",
+        title: data.title || "TikTok Video",
+        author: data.author?.nickname || data.author?.unique_id || "TikTok Creator",
+        duration: data.duration || data.music_info?.duration || 15,
+        cover: data.cover || data.origin_cover || data.music_info?.cover || null,
+        videoUrl: playUrl,
+        audioUrl: musicUrl,
+        musicTitle: data.music_info?.title || null,
+        musicAuthor: data.music_info?.author || null,
+        directStream: true
+      };
+    }
+  }
+  throw new Error(`TikWM code ${json.code}`);
+}
+
+async function resolveTikTokViaSSSTik(tUrl) {
+  const res = await fetch("https://ssstik.io/abc?url=dl", {
+    method: "POST",
+    headers: {
+      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+      "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+      "HX-Request": "true"
+    },
+    body: `id=${encodeURIComponent(tUrl)}&locale=en&tt=0`,
+    signal: AbortSignal.timeout(4500)
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const html = await res.text();
+  const vidMatch = html.match(/href="(https:\/\/[^"]+)"[^>]*class="[^"]*without_watermark/i) ||
+                   html.match(/href="(https:\/\/[^"]+)"/i);
+  const musMatch = html.match(/href="(https:\/\/[^"]+)"[^>]*class="[^"]*music/i);
+  const vidUrl = vidMatch?.[1];
+  if (!vidUrl || !vidUrl.startsWith("http")) throw new Error("No SSSTik video link");
+
+  // Verify CDN reachability fast (2s) so unreachable CDN IPs never stall downstream delivery
+  const probe = await fetch(vidUrl, {
+    method: "HEAD",
+    headers: { "User-Agent": "Mozilla/5.0" },
+    signal: AbortSignal.timeout(2000)
+  });
+  if (!probe.ok) throw new Error(`SSSTik CDN HTTP ${probe.status}`);
+
+  console.log("[TIKTOK] Fast SSSTik Success (verified CDN)");
+  return {
+    type: "TikTok",
+    title: "TikTok Video",
+    author: "TikTok Creator",
+    cover: null,
+    videoUrl: vidUrl,
+    audioUrl: musMatch?.[1] || null,
+    directStream: true
+  };
+}
+
 async function resolveTikTok(rawUrl) {
   const url = rawUrl.trim();
-  console.log(`[TIKTOK] Starting multi-tier resolution for: ${url}`);
+  const tStart = Date.now();
+  console.log(`[TIKTOK] Starting parallel multi-tier resolution for: ${url}`);
 
   // Auto-expand shortlinks (vm.tiktok.com, vt.tiktok.com, v.douyin.com, tiktok.com/t/)
   let canonicalUrl = url;
   if (url.includes("vm.tiktok.com") || url.includes("vt.tiktok.com") || url.includes("v.douyin.com") || url.includes("/t/")) {
     canonicalUrl = await expandShortUrl(url);
-    console.log(`[TIKTOK] Shortlink expanded to: ${canonicalUrl}`);
+    console.log(`[TIKTOK] Shortlink expanded in ${Date.now() - tStart}ms -> ${canonicalUrl}`);
   }
 
-  // Fetch authentic metadata in background via oEmbed if available
-  let oEmbedMeta = null;
+  // Run oEmbed metadata fetch IN PARALLEL with the fastest resolver race
+  const oEmbedPromise = getTikTokOEmbed(canonicalUrl).catch(() => null);
+
+  let resolved = null;
   try {
-    oEmbedMeta = await getTikTokOEmbed(canonicalUrl);
-  } catch (_) {}
-
-  const candidateUrls = [canonicalUrl, url].filter((v, i, a) => a.indexOf(v) === i);
-
-  // TIER 1: TikWM Direct & Mirror with Auto-Retry
-  for (const tUrl of candidateUrls) {
-    const endpoints = [
-      "https://www.tikwm.com/api/",
-      "https://tikwm.com/api/"
-    ];
-    for (let epIdx = 0; epIdx < endpoints.length; epIdx++) {
-      const ep = endpoints[epIdx];
+    resolved = await Promise.any([
+      resolveTikTokViaCobalt(canonicalUrl),
+      resolveTikTokViaTikWM(canonicalUrl, "https://www.tikwm.com/api/"),
+      resolveTikTokViaSSSTik(canonicalUrl)
+    ]);
+  } catch (_) {
+    // Fallback second wave (mirror endpoints + original shortlink if different)
+    const fallbackTargets = [canonicalUrl, url].filter((v, i, a) => a.indexOf(v) === i);
+    for (const tUrl of fallbackTargets) {
       try {
-        const res = await fetch(`${ep}?url=${encodeURIComponent(tUrl)}&hd=1`, {
-          headers: {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
-            "Accept": "application/json, text/plain, */*"
-          },
-          signal: AbortSignal.timeout(8000)
-        });
-        if (res.ok) {
-          const json = await res.json();
-          if (json.code === 0 && json.data) {
-            const data = json.data;
-            let playUrl = data.hdplay || data.play || data.wmplay;
-            if (playUrl && typeof playUrl === "string" && playUrl.startsWith("/")) {
-              playUrl = "https://www.tikwm.com" + playUrl;
-            }
-            let musicUrl = data.music || data.music_info?.play || null;
-            if (musicUrl && typeof musicUrl === "string" && musicUrl.startsWith("/")) {
-              musicUrl = "https://www.tikwm.com" + musicUrl;
-            }
-
-            if (playUrl) {
-              console.log(`[TIKTOK] Tier 1 (TikWM) Success via ${ep} (hasAudioUrl=${Boolean(musicUrl)})`);
-              return {
-                type: "TikTok",
-                title: data.title || oEmbedMeta?.title || "TikTok Video",
-                author: data.author?.nickname || data.author?.unique_id || oEmbedMeta?.author || "TikTok Creator",
-                duration: data.duration || data.music_info?.duration || 15,
-                cover: data.cover || data.origin_cover || data.music_info?.cover || oEmbedMeta?.cover,
-                videoUrl: playUrl,
-                audioUrl: musicUrl,
-                musicTitle: data.music_info?.title || null,
-                musicAuthor: data.music_info?.author || null,
-                directStream: true
-              };
-            }
-          } else if (json.code === -1 && epIdx === 0) {
-            // TikWM enforces 1 req/sec on free endpoint; brief backoff before mirror retry
-            await new Promise(r => setTimeout(r, 1100));
-          }
-        }
-      } catch (err) {
-        console.warn(`[TIKTOK] TikWM error on ${ep}:`, err.message);
-      }
+        resolved = await Promise.any([
+          resolveTikTokViaTikWM(tUrl, "https://tikwm.com/api/"),
+          resolveTikTokViaCobalt(tUrl)
+        ]);
+        if (resolved) break;
+      } catch (_) {}
     }
   }
 
-  // TIER 2: Cobalt High-Speed Dedicated Stream (Full Audio & Video Muxed)
-  for (const tUrl of candidateUrls) {
-    const cobaltHosts = [
-      "https://cobalt-latest-a04h.onrender.com",
-      "https://cobalt.api.redstream.org"
-    ];
-    for (const host of cobaltHosts) {
-      try {
-        const res = await fetch(host, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-            "User-Agent": "Mozilla/5.0"
-          },
-          body: JSON.stringify({
-            url: tUrl,
-            videoQuality: "720",
-            downloadMode: "auto"
-          }),
-          signal: AbortSignal.timeout(8000)
-        });
-        if (res.ok) {
-          const data = await res.json();
-          if (data && (data.status === "tunnel" || data.status === "redirect" || data.status === "stream") && data.url) {
-            console.log(`[TIKTOK] Tier 2 (Cobalt) Success via ${host}`);
-            return {
-              type: "TikTok",
-              title: data.filename || oEmbedMeta?.title || "TikTok Video",
-              author: oEmbedMeta?.author || "TikTok Creator",
-              cover: oEmbedMeta?.cover,
-              videoUrl: data.url,
-              directStream: true
-            };
-          }
-        }
-      } catch (err) {
-        console.warn(`[TIKTOK] Cobalt error on ${host}:`, err.message);
+  if (resolved) {
+    const oEmbedMeta = await Promise.race([
+      oEmbedPromise,
+      new Promise(r => setTimeout(() => r(null), 500))
+    ]);
+    if (oEmbedMeta) {
+      if (!resolved.title || resolved.title === "TikTok Video" || resolved.title.startsWith("tiktok_")) {
+        resolved.title = oEmbedMeta.title || resolved.title;
+      }
+      if (!resolved.author || resolved.author === "TikTok Creator") {
+        resolved.author = oEmbedMeta.author || resolved.author;
+      }
+      if (!resolved.cover && oEmbedMeta.cover) {
+        resolved.cover = oEmbedMeta.cover;
       }
     }
+    console.log(`[TIKTOK] Resolved in ${Date.now() - tStart}ms`);
+    return resolved;
   }
 
-  // TIER 3: SSSTik Engine Scraper (tikcdn.io)
-  for (const tUrl of candidateUrls) {
-    try {
-      const res = await fetch("https://ssstik.io/abc?url=dl", {
-        method: "POST",
-        headers: {
-          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-          "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
-          "HX-Request": "true"
-        },
-        body: `id=${encodeURIComponent(tUrl)}&locale=en&tt=0`,
-        signal: AbortSignal.timeout(7000)
-      });
-      if (res.ok) {
-        const html = await res.text();
-        const match = html.match(/href="(https:\/\/[^"]+)"[^>]*class="[^"]*without_watermark/i) ||
-                      html.match(/href="(https:\/\/[^"]+)"/i);
-        if (match && match[1] && (match[1].includes("tikcdn.io") || match[1].includes(".mp4") || match[1].startsWith("http"))) {
-          console.log("[TIKTOK] Tier 3 (SSSTik) Success");
-          return {
-            type: "TikTok",
-            title: oEmbedMeta?.title || "TikTok Video",
-            author: oEmbedMeta?.author || "TikTok Creator",
-            cover: oEmbedMeta?.cover,
-            videoUrl: match[1],
-            directStream: true
-          };
-        }
-      }
-    } catch (err) {
-      console.warn("[TIKTOK] SSSTik error:", err.message);
-    }
-  }
-
-  console.warn(`[TIKTOK] All dedicated tiers exhausted for: ${url}`);
+  console.warn(`[TIKTOK] All tiers exhausted in ${Date.now() - tStart}ms for: ${url}`);
   return null;
 }
 
-// 2. Cobalt Multi-Host Resolver (Instagram, Facebook, Twitter, Reddit) - Complete with Audio & Video Muxed
+// 2. Cobalt Multi-Host Resolver (Instagram, Facebook, Twitter, Reddit) - Active Hosts Only
 const COBALT_HOSTS = [
-  "https://omnistream-api.alexraselchodhury.workers.dev",
-  "https://cobalt-kh9d.onrender.com",
   "https://cobalt-latest-a04h.onrender.com",
-  "https://co.wuk.sh",
-  "https://cobalt.xy2401.com",
-  "https://cobalt.api.redstream.org"
+  "https://omnistream-api.alexraselchodhury.workers.dev",
+  "https://cobalt-kh9d.onrender.com"
 ];
 
 async function resolveCobalt(url, quality = "720") {
-  for (const host of COBALT_HOSTS) {
-    try {
+  try {
+    return await Promise.any(COBALT_HOSTS.map(async (host) => {
       const res = await fetch(host, {
         method: "POST",
         headers: {
@@ -2192,23 +2226,23 @@ async function resolveCobalt(url, quality = "720") {
           downloadMode: "auto",
           alwaysProxy: true
         }),
-        signal: AbortSignal.timeout(9000)
+        signal: AbortSignal.timeout(6500)
       });
-      if (res.ok) {
-        const json = await res.json();
-        const streamUrl = json.url;
-        if (streamUrl && streamUrl.startsWith("http")) {
-          return {
-            type: "Social Video",
-            title: json.filename?.replace(/\.[^/.]+$/, "") || "Social Media Video",
-            author: "Creator",
-            videoUrl: streamUrl,
-            directStream: true
-          };
-        }
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const json = await res.json();
+      const streamUrl = json.url;
+      if (streamUrl && streamUrl.startsWith("http")) {
+        return {
+          type: "Social Video",
+          title: json.filename?.replace(/\.[^/.]+$/, "") || "Social Media Video",
+          author: "Creator",
+          videoUrl: streamUrl,
+          directStream: true
+        };
       }
-    } catch (_) {}
-  }
+      throw new Error("No stream URL");
+    }));
+  } catch (_) {}
   return null;
 }
 
@@ -3036,8 +3070,8 @@ async function resolveMega(url) {
 // ==================== AUDIO EXTRACTORS & DELIVERY ====================
 
 async function resolveCobaltAudio(url) {
-  for (const host of COBALT_HOSTS) {
-    try {
+  try {
+    return await Promise.any(COBALT_HOSTS.map(async (host) => {
       const res = await fetch(host, {
         method: "POST",
         headers: {
@@ -3051,17 +3085,17 @@ async function resolveCobaltAudio(url) {
           audioFormat: "mp3",
           alwaysProxy: true
         }),
-        signal: AbortSignal.timeout(8000)
+        signal: AbortSignal.timeout(4500)
       });
-      if (res.ok) {
-        const json = await res.json();
-        const streamUrl = json.url;
-        if (streamUrl && streamUrl.startsWith("http")) {
-          return streamUrl;
-        }
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const json = await res.json();
+      const streamUrl = json.url;
+      if (streamUrl && streamUrl.startsWith("http")) {
+        return streamUrl;
       }
-    } catch (_) {}
-  }
+      throw new Error("No audio URL");
+    }));
+  } catch (_) {}
   return null;
 }
 
@@ -3249,7 +3283,7 @@ async function convertMediaToMp3File(inputPathOrUrl, outMp3Path, isRemoteUrl = f
   return outMp3Path;
 }
 
-async function deliverAudioTrack(chatId, url, media, safeTitle, platformName, videoBuffer = null) {
+async function deliverAudioTrack(chatId, url, media, safeTitle, platformName, videoBuffer = null, preExtractedAudioPath = null, preDownloadedVideoPath = null) {
   const tempFilesToCleanup = [];
   const registerTemp = (p) => { if (p) tempFilesToCleanup.push(p); return p; };
 
@@ -3265,12 +3299,12 @@ async function deliverAudioTrack(chatId, url, media, safeTitle, platformName, vi
       ...(isTikTok ? { "Referer": "https://www.tiktok.com/" } : { "Referer": url })
     };
 
-    // 1. If no direct audioUrl yet, query audio resolvers
-    if (!audioUrl) {
+    // Skip slow Cobalt audio probe on TikTok if we already have a pre-extracted/local video file to convert in <0.4s
+    if (!audioUrl && !preExtractedAudioPath && !preDownloadedVideoPath) {
       if (isYt) {
         audioUrl = await resolveYouTubeAudio(url);
       }
-      if (!audioUrl) {
+      if (!audioUrl && !isTikTok) {
         audioUrl = await resolveCobaltAudio(url);
       }
     }
@@ -3299,12 +3333,12 @@ async function deliverAudioTrack(chatId, url, media, safeTitle, platformName, vi
       ]
     };
 
-    let finalAudioPath = null;
+    let finalAudioPath = preExtractedAudioPath && fs.existsSync(preExtractedAudioPath) ? preExtractedAudioPath : null;
     let finalExt = "mp3";
     let finalMime = "audio/mpeg";
 
     // 2. Download & verify candidate audioUrl first (catches 0-byte Cobalt tunnels, HTML blocks, or MP4 containers)
-    if (audioUrl && typeof audioUrl === "string" && audioUrl.startsWith("http") && audioUrl !== media?.videoUrl) {
+    if (!finalAudioPath && audioUrl && typeof audioUrl === "string" && audioUrl.startsWith("http") && audioUrl !== media?.videoUrl) {
       try {
         const dl = await downloadVerifiedTempMedia(audioUrl, mediaHeaders, "omni_audio");
         registerTemp(dl.path);
@@ -3335,7 +3369,21 @@ async function deliverAudioTrack(chatId, url, media, safeTitle, platformName, vi
       }
     }
 
-    // 3. Guaranteed Audio Extraction Fallback: Extract clean MP3 from videoBuffer or media.videoUrl via ffmpeg
+    // 3a. Reuse pre-downloaded video file if available (zero duplicate network download!)
+    if (!finalAudioPath && preDownloadedVideoPath && fs.existsSync(preDownloadedVideoPath)) {
+      try {
+        const mp3Out = registerTemp(path.join(os.tmpdir(), `omni_local_mp3_${Date.now()}_${Math.random().toString(36).slice(2, 7)}.mp3`));
+        await convertMediaToMp3File(preDownloadedVideoPath, mp3Out, false);
+        finalAudioPath = mp3Out;
+        finalExt = "mp3";
+        finalMime = "audio/mpeg";
+        console.log(`[AUDIO EXTRACT FAST] Reused local video -> MP3 (${fs.statSync(finalAudioPath).size} bytes)`);
+      } catch (preConvErr) {
+        console.warn("[AUDIO PRE-DOWNLOADED EXTRACT NOTICE]:", preConvErr.message);
+      }
+    }
+
+    // 3b. Guaranteed Audio Extraction Fallback: Extract clean MP3 from videoBuffer or media.videoUrl via ffmpeg
     if (!finalAudioPath && videoBuffer && videoBuffer.byteLength > 1000 && videoBuffer.byteLength < 95 * 1024 * 1024) {
       try {
         const tmpVid = registerTemp(path.join(os.tmpdir(), `omni_vbuf_${Date.now()}_${Math.random().toString(36).slice(2, 7)}.mp4`));
@@ -3659,33 +3707,78 @@ async function processMediaUrl(rawUrl, chatId, progressMsgId, userId) {
         parse_mode: "HTML"
       });
 
-      const baseCaption = `🎬 <b>${escapeHtml(safeTitle)}</b>\n\n` +
+      const isTikTokPlatform = media.type === "TikTok" || platformName === "TikTok";
+      const videoCaptionTitle = safeTitle.length > 240 ? safeTitle.slice(0, 237) + "..." : safeTitle;
+      let baseCaption = `🎬 <b>${escapeHtml(videoCaptionTitle)}</b>\n\n` +
         `👤 <b>Platform:</b> ${escapeHtml(media.type || platformName)}\n` +
         (media.duration ? `⏱ <b>Duration:</b> ${formatSeconds(media.duration)}\n` : "") +
         `⚡ <i>Downloaded via OmniStream Bot (@OmniStream34_bot)</i>`;
+      if (baseCaption.length > 1000) {
+        baseCaption = `🎬 <b>${escapeHtml(videoCaptionTitle.slice(0, 120))}</b>\n👤 <b>Platform:</b> ${escapeHtml(media.type || platformName)}\n⚡ <i>@OmniStream34_bot</i>`;
+      }
 
       const reqHeaders = media.headers || {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
-        "Referer": media.type === "TikTok" ? "https://www.tiktok.com/" : url
+        "Referer": isTikTokPlatform ? "https://www.tiktok.com/" : url
       };
 
-      // Extract thumbnail preview
-      const thumbBuffer = await extractThumbnailBuffer(media, media.videoUrl);
+      // Extract thumbnail preview (run in parallel on TikTok so it adds 0ms to download start)
+      const thumbPromise = extractThumbnailBuffer(media, isTikTokPlatform ? null : media.videoUrl);
+      let thumbBuffer = isTikTokPlatform ? null : await thumbPromise;
 
-      // STEP 1: Process and send video file FIRST
+      // STEP 1: Process and send video file FIRST (with single-download fast path for TikTok)
       let videoDelivered = false;
-      try {
-        const videoInput = InputFile.fromUrl(media.videoUrl, standardizedFilename, "video/mp4", reqHeaders);
+      let localTikTokVideoPath = null;
+      let preExtractedMp3Path = null;
+      let mp3ExtractPromise = null;
 
-        // Stream video directly in chunks with thumbnail preview (zero RAM buffer, unlimited timeout)
-        let sendRes = await sendTgVideo(chatId, videoInput, standardizedFilename, baseCaption, defaultMarkup, media.duration, thumbBuffer);
-        if (!sendRes || !sendRes.ok) {
-          console.warn("[STREAM VIDEO] sendTgVideo fallback to document stream:", sendRes?.error || sendRes?.description);
-          sendRes = await sendTgDocument(chatId, videoInput, standardizedFilename, baseCaption, defaultMarkup);
+      try {
+        if (isTikTokPlatform) {
+          try {
+            // Download TikTok video ONCE to local temp (48MB cap) while thumbnail resolves in parallel -> upload video & extract MP3 simultaneously!
+            const [dlVid, resolvedThumb] = await Promise.all([
+              downloadVerifiedTempMedia(media.videoUrl, reqHeaders, "omni_tt_vid", 48 * 1024 * 1024),
+              Promise.race([thumbPromise, new Promise((r) => setTimeout(() => r(null), 2000))])
+            ]);
+            thumbBuffer = resolvedThumb;
+            localTikTokVideoPath = dlVid.path;
+            media.size = dlVid.bytes;
+            if (!media.audioUrl) {
+              const tmpMp3 = path.join(os.tmpdir(), `omni_tt_mp3_${Date.now()}_${Math.random().toString(36).slice(2, 7)}.mp3`);
+              mp3ExtractPromise = convertMediaToMp3File(localTikTokVideoPath, tmpMp3, false)
+                .then((p) => { preExtractedMp3Path = p; return p; })
+                .catch((err) => { console.warn("[TIKTOK PARALLEL MP3 NOTICE]:", err.message); return null; });
+            }
+            const localInput = InputFile.fromPath(localTikTokVideoPath, standardizedFilename, "video/mp4");
+            let sendRes = await sendTgVideo(chatId, localInput, standardizedFilename, baseCaption, defaultMarkup, media.duration, thumbBuffer);
+            if (!sendRes || !sendRes.ok) {
+              sendRes = await sendTgDocument(chatId, InputFile.fromPath(localTikTokVideoPath, standardizedFilename, "video/mp4"), standardizedFilename, baseCaption, defaultMarkup);
+            }
+            if (sendRes && sendRes.ok) {
+              videoDelivered = true;
+              console.log(`[DELIVERED TIKTOK VIDEO FAST] Video delivered from single local download to ${chatId}`);
+            }
+          } catch (fastErr) {
+            console.warn("[TIKTOK FAST PATH NOTICE] Falling back to streaming:", fastErr.message);
+            if (!thumbBuffer) {
+              thumbBuffer = await Promise.race([thumbPromise, new Promise((r) => setTimeout(() => r(null), 1500))]);
+            }
+          }
         }
-        if (sendRes && sendRes.ok) {
-          videoDelivered = true;
-          console.log(`[DELIVERED VIDEO] Video file sent successfully to ${chatId}`);
+
+        if (!videoDelivered) {
+          const videoInput = InputFile.fromUrl(media.videoUrl, standardizedFilename, "video/mp4", reqHeaders);
+
+          // Stream video directly in chunks with thumbnail preview (zero RAM buffer, unlimited timeout)
+          let sendRes = await sendTgVideo(chatId, videoInput, standardizedFilename, baseCaption, defaultMarkup, media.duration, thumbBuffer);
+          if (!sendRes || !sendRes.ok) {
+            console.warn("[STREAM VIDEO] sendTgVideo fallback to document stream:", sendRes?.error || sendRes?.description);
+            sendRes = await sendTgDocument(chatId, videoInput, standardizedFilename, baseCaption, defaultMarkup);
+          }
+          if (sendRes && sendRes.ok) {
+            videoDelivered = true;
+            console.log(`[DELIVERED VIDEO] Video file sent successfully to ${chatId}`);
+          }
         }
       } catch (streamErr) {
         console.warn("Direct video streaming notice, trying URL fallback:", streamErr.message);
@@ -3725,10 +3818,34 @@ async function processMediaUrl(rawUrl, chatId, progressMsgId, userId) {
         const canDeliverAudio = isYt || (media.type !== "TeraBox" && media.type !== "MEGA");
 
         if (canDeliverAudio) {
-          console.log(`[AUDIO DELIVERY] Video confirmed delivered. Now delivering audio track for ${chatId}...`);
-          await deliverAudioTrack(chatId, url, media, safeTitle, platformName);
+          try {
+            if (mp3ExtractPromise) await mp3ExtractPromise;
+            console.log(`[AUDIO DELIVERY] Video confirmed delivered. Now delivering audio track for ${chatId}...`);
+            await deliverAudioTrack(chatId, url, media, safeTitle, platformName, null, preExtractedMp3Path, localTikTokVideoPath);
+          } finally {
+            if (localTikTokVideoPath && fs.existsSync(localTikTokVideoPath)) {
+              try { fs.unlinkSync(localTikTokVideoPath); } catch (_) {}
+            }
+            if (preExtractedMp3Path && fs.existsSync(preExtractedMp3Path)) {
+              try { fs.unlinkSync(preExtractedMp3Path); } catch (_) {}
+            }
+          }
+        } else {
+          if (localTikTokVideoPath && fs.existsSync(localTikTokVideoPath)) {
+            try { fs.unlinkSync(localTikTokVideoPath); } catch (_) {}
+          }
         }
         return;
+      }
+
+      if (mp3ExtractPromise) {
+        await mp3ExtractPromise.catch(() => null);
+      }
+      if (localTikTokVideoPath && fs.existsSync(localTikTokVideoPath)) {
+        try { fs.unlinkSync(localTikTokVideoPath); } catch (_) {}
+      }
+      if (preExtractedMp3Path && fs.existsSync(preExtractedMp3Path)) {
+        try { fs.unlinkSync(preExtractedMp3Path); } catch (_) {}
       }
     }
 
