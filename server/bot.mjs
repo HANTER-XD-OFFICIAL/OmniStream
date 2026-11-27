@@ -802,7 +802,7 @@ async function sendTgMultipartStream(method, fields, inputFile, fileFieldName = 
       ]);
     }
 
-    const filename = inputFile.filename || "file.bin";
+    const filename = String(inputFile.filename || "file.bin").replace(/[\r\n"]/g, "_");
     const mimeType = inputFile.mimeType || "application/octet-stream";
     const fileHeader = `--${boundary}\r\nContent-Disposition: form-data; name="${fileFieldName}"; filename="${filename}"\r\nContent-Type: ${mimeType}\r\n\r\n`;
     const postamble = `\r\n--${boundary}--\r\n`;
@@ -851,7 +851,12 @@ async function sendTgMultipartStream(method, fields, inputFile, fileFieldName = 
       duplex: "half"
     });
 
-    return await res.json();
+    const rawText = await res.text();
+    try {
+      return JSON.parse(rawText);
+    } catch (_) {
+      return { ok: false, error: `HTTP ${res.status}: ${rawText.slice(0, 200)}` };
+    }
   } catch (err) {
     console.error(`sendTgMultipartStream error on ${method}:`, err.message);
     return { ok: false, error: err.message };
@@ -878,13 +883,15 @@ async function sendTgVideoStream(chatId, inputFile, caption, replyMarkup = null,
 }
 
 async function sendTgAudioStream(chatId, inputFile, caption, title = "OmniStream Audio Track", performer = "OmniStream", replyMarkup = null, duration = null) {
+  const cleanTitle = String(title || "OmniStream Audio Track").replace(/[\r\n]+/g, " ").trim().slice(0, 64);
+  const cleanPerformer = String(performer || "OmniStream").replace(/[\r\n]+/g, " ").trim().slice(0, 64);
   const fields = {
     chat_id: String(chatId),
     parse_mode: "HTML"
   };
   if (caption) fields.caption = caption;
-  if (title) fields.title = title;
-  if (performer) fields.performer = performer;
+  if (cleanTitle) fields.title = cleanTitle;
+  if (cleanPerformer) fields.performer = cleanPerformer;
   if (duration && Number(duration) > 0) fields.duration = String(Math.floor(duration));
   if (replyMarkup) fields.reply_markup = JSON.stringify(replyMarkup);
 
@@ -2030,7 +2037,8 @@ async function resolveTikTok(rawUrl) {
       "https://www.tikwm.com/api/",
       "https://tikwm.com/api/"
     ];
-    for (const ep of endpoints) {
+    for (let epIdx = 0; epIdx < endpoints.length; epIdx++) {
+      const ep = endpoints[epIdx];
       try {
         const res = await fetch(`${ep}?url=${encodeURIComponent(tUrl)}&hd=1`, {
           headers: {
@@ -2044,23 +2052,32 @@ async function resolveTikTok(rawUrl) {
           if (json.code === 0 && json.data) {
             const data = json.data;
             let playUrl = data.hdplay || data.play || data.wmplay;
-            if (playUrl && playUrl.startsWith("/")) {
+            if (playUrl && typeof playUrl === "string" && playUrl.startsWith("/")) {
               playUrl = "https://www.tikwm.com" + playUrl;
+            }
+            let musicUrl = data.music || data.music_info?.play || null;
+            if (musicUrl && typeof musicUrl === "string" && musicUrl.startsWith("/")) {
+              musicUrl = "https://www.tikwm.com" + musicUrl;
             }
 
             if (playUrl) {
-              console.log(`[TIKTOK] Tier 1 (TikWM) Success via ${ep}`);
+              console.log(`[TIKTOK] Tier 1 (TikWM) Success via ${ep} (hasAudioUrl=${Boolean(musicUrl)})`);
               return {
                 type: "TikTok",
                 title: data.title || oEmbedMeta?.title || "TikTok Video",
                 author: data.author?.nickname || data.author?.unique_id || oEmbedMeta?.author || "TikTok Creator",
-                duration: data.duration || 15,
-                cover: data.cover || data.origin_cover || oEmbedMeta?.cover,
+                duration: data.duration || data.music_info?.duration || 15,
+                cover: data.cover || data.origin_cover || data.music_info?.cover || oEmbedMeta?.cover,
                 videoUrl: playUrl,
-                audioUrl: data.music || data.music_info?.play,
+                audioUrl: musicUrl,
+                musicTitle: data.music_info?.title || null,
+                musicAuthor: data.music_info?.author || null,
                 directStream: true
               };
             }
+          } else if (json.code === -1 && epIdx === 0) {
+            // TikWM enforces 1 req/sec on free endpoint; brief backoff before mirror retry
+            await new Promise(r => setTimeout(r, 1100));
           }
         }
       } catch (err) {
@@ -3127,11 +3144,126 @@ async function resolveYouTubeAudio(url) {
   return null;
 }
 
+async function downloadVerifiedTempMedia(targetUrl, headers = {}, prefix = "omni_media", maxBytes = 49 * 1024 * 1024) {
+  const uniqueId = `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}.bin`;
+  const tmpPath = path.join(os.tmpdir(), uniqueId);
+  try {
+    const res = await fetch(targetUrl, {
+      headers: {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
+        ...headers
+      },
+      redirect: "follow",
+      signal: AbortSignal.timeout(45000)
+    });
+    if (!res.ok || !res.body) {
+      throw new Error(`HTTP ${res.status}`);
+    }
+
+    const contentType = (res.headers.get("content-type") || "").toLowerCase();
+    if (contentType.includes("text/html") || contentType.includes("application/json")) {
+      throw new Error(`Unexpected non-media content-type: ${contentType}`);
+    }
+
+    const contentLengthHeader = parseInt(res.headers.get("content-length") || "0", 10);
+    if (contentLengthHeader > maxBytes) {
+      throw new Error(`Media exceeds limit (${contentLengthHeader} bytes)`);
+    }
+
+    const writeStream = fs.createWriteStream(tmpPath);
+    let totalBytes = 0;
+    const reader = res.body.getReader();
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength > 0) {
+          totalBytes += value.byteLength;
+          if (totalBytes > maxBytes) {
+            throw new Error(`Stream exceeded ${maxBytes} bytes`);
+          }
+          if (!writeStream.write(value)) {
+            await new Promise((resolve) => writeStream.once("drain", resolve));
+          }
+        }
+      }
+    } finally {
+      try { reader.releaseLock(); } catch (_) {}
+      await new Promise((resolve) => writeStream.end(resolve));
+    }
+
+    if (totalBytes < 2048 || !fs.existsSync(tmpPath)) {
+      throw new Error(`Empty or too small media response (${totalBytes} bytes)`);
+    }
+
+    // Inspect magic header to reject HTML/JSON payloads returned with HTTP 200
+    const fd = fs.openSync(tmpPath, "r");
+    const headBuf = Buffer.alloc(64);
+    const bytesRead = fs.readSync(fd, headBuf, 0, 64, 0);
+    fs.closeSync(fd);
+    const headText = headBuf.subarray(0, bytesRead).toString("utf8").trimStart().toLowerCase();
+    if (headText.startsWith("<!doctype") || headText.startsWith("<html") || headText.startsWith("{\"status\":\"error\"") || headText.startsWith("{\"error\"")) {
+      throw new Error("Remote endpoint returned HTML/JSON error instead of media");
+    }
+
+    const isMp4Container = contentType.includes("video/") ||
+      targetUrl.toLowerCase().includes(".mp4") ||
+      (bytesRead >= 8 && headBuf.subarray(4, 8).toString("ascii") === "ftyp");
+
+    return {
+      path: tmpPath,
+      bytes: totalBytes,
+      contentType,
+      isMp4Container
+    };
+  } catch (err) {
+    if (fs.existsSync(tmpPath)) {
+      try { fs.unlinkSync(tmpPath); } catch (_) {}
+    }
+    throw err;
+  }
+}
+
+async function convertMediaToMp3File(inputPathOrUrl, outMp3Path, isRemoteUrl = false, headers = {}) {
+  const ffmpegBin = await getFfmpegBinary();
+  const args = ["-y"];
+  if (isRemoteUrl) {
+    const ua = headers["User-Agent"] || "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36";
+    args.push("-user_agent", ua);
+    if (headers["Referer"]) {
+      args.push("-headers", `Referer: ${headers["Referer"]}\r\n`);
+    }
+  }
+  args.push(
+    "-i", inputPathOrUrl,
+    "-vn",
+    "-acodec", "libmp3lame",
+    "-ab", "192k",
+    "-ar", "44100",
+    outMp3Path
+  );
+  await execFileAsync(ffmpegBin, args, { timeout: 90000 });
+  if (!fs.existsSync(outMp3Path) || fs.statSync(outMp3Path).size < 2048) {
+    throw new Error("ffmpeg produced empty MP3 output");
+  }
+  return outMp3Path;
+}
+
 async function deliverAudioTrack(chatId, url, media, safeTitle, platformName, videoBuffer = null) {
+  const tempFilesToCleanup = [];
+  const registerTemp = (p) => { if (p) tempFilesToCleanup.push(p); return p; };
+
   try {
     let audioUrl = media?.audioUrl || null;
     const lower = url.toLowerCase();
     const isYt = lower.includes("youtube.com") || lower.includes("youtu.be");
+    const isTikTok = lower.includes("tiktok.com") || lower.includes("douyin.com") || lower.includes("tiktokv.com") || platformName === "TikTok";
+
+    const mediaHeaders = {
+      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
+      ...(media?.headers || {}),
+      ...(isTikTok ? { "Referer": "https://www.tiktok.com/" } : { "Referer": url })
+    };
 
     // 1. If no direct audioUrl yet, query audio resolvers
     if (!audioUrl) {
@@ -3141,29 +3273,24 @@ async function deliverAudioTrack(chatId, url, media, safeTitle, platformName, vi
       if (!audioUrl) {
         audioUrl = await resolveCobaltAudio(url);
       }
-      // Guaranteed stream extraction fallback: the extracted media stream container itself contains the full audio track!
-      if (!audioUrl && media?.videoUrl && media.videoUrl.startsWith("http")) {
-        console.log(`[AUDIO TRACK GUARANTEE] Re-using media stream container as audio track for ${chatId}`);
-        audioUrl = media.videoUrl;
-      }
     }
 
-    const cleanTitle = (media?.title || safeTitle || "Audio Track")
+    const displayAudioTitle = (media?.musicTitle || media?.title || safeTitle || "Audio Track")
+      .replace(/[\r\n]+/g, " ")
+      .trim();
+    const displayAudioAuthor = (media?.musicAuthor || media?.author || platformName || "Creator")
+      .replace(/[\r\n]+/g, " ")
+      .trim();
+
+    const cleanFilenameBase = (media?.title || safeTitle || "Audio Track")
       .replace(/&[a-zA-Z0-9#x]+;/g, "")
       .replace(/[^\w\s-]/g, "")
       .trim()
       .substring(0, 45) || "Audio";
 
-    const isDirectMediaContainer = Boolean(audioUrl && (audioUrl === media?.videoUrl || audioUrl.includes(".mp4")));
-    const audioExt = isDirectMediaContainer ? "m4a" : "mp3";
-    const audioMime = isDirectMediaContainer ? "audio/mp4" : "audio/mpeg";
-
-    const audioFilename = formatOmniStreamFilename(platformName, cleanTitle, audioExt);
-    const audioCaption = `🎵 <b>${escapeHtml(safeTitle)}</b>\n\n` +
-      `👤 <b>Artist/Creator:</b> ${escapeHtml(media?.author || "Creator")}\n` +
-      `📻 <b>Format:</b> High Quality Audio (${audioExt.toUpperCase()})\n` +
-      `🌐 <b>Platform:</b> ${escapeHtml(platformName)}\n\n` +
-      `⚡ <i>Audio track extracted via OmniStream Bot (@OmniStream34_bot)</i>`;
+    // Guard against Telegram's 1024-char caption limit (long TikTok hashtag descriptions would otherwise fail sendAudio)
+    const captionTitle = displayAudioTitle.length > 220 ? displayAudioTitle.slice(0, 217) + "..." : displayAudioTitle;
+    const captionAuthor = displayAudioAuthor.length > 80 ? displayAudioAuthor.slice(0, 77) + "..." : displayAudioAuthor;
 
     const audioMarkup = {
       inline_keyboard: [
@@ -3172,57 +3299,170 @@ async function deliverAudioTrack(chatId, url, media, safeTitle, platformName, vi
       ]
     };
 
-    // 2. Stream audio from audioUrl in chunks using InputFile (zero server buffer, unlimited timeout)
-    if (audioUrl && audioUrl.startsWith("http")) {
+    let finalAudioPath = null;
+    let finalExt = "mp3";
+    let finalMime = "audio/mpeg";
+
+    // 2. Download & verify candidate audioUrl first (catches 0-byte Cobalt tunnels, HTML blocks, or MP4 containers)
+    if (audioUrl && typeof audioUrl === "string" && audioUrl.startsWith("http") && audioUrl !== media?.videoUrl) {
       try {
-        const audioInput = InputFile.fromUrl(audioUrl, audioFilename, audioMime, {
-          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-          "Referer": lower.includes("tiktok.com") ? "https://www.tiktok.com/" : url
-        });
+        const dl = await downloadVerifiedTempMedia(audioUrl, mediaHeaders, "omni_audio");
+        registerTemp(dl.path);
 
-        const aRes = await sendTgAudio(chatId, audioInput, audioFilename, audioCaption, safeTitle, media?.author || platformName, audioMarkup, media?.duration);
-        if (aRes && aRes.ok) {
-          console.log(`[DELIVERED AUDIO] Audio stream sent to ${chatId}`);
-          return true;
+        if (dl.isMp4Container || dl.contentType.includes("video/") || dl.contentType.includes("audio/mp4")) {
+          // Convert container/M4A to clean 192kbps MP3 so Telegram sendAudio always accepts & plays it
+          const mp3Out = registerTemp(path.join(os.tmpdir(), `omni_conv_${Date.now()}_${Math.random().toString(36).slice(2, 7)}.mp3`));
+          try {
+            await convertMediaToMp3File(dl.path, mp3Out, false);
+            finalAudioPath = mp3Out;
+            finalExt = "mp3";
+            finalMime = "audio/mpeg";
+          } catch (convErr) {
+            console.warn("[AUDIO CONVERT NOTICE] Using original audio/mp4 container:", convErr.message);
+            if (!dl.contentType.includes("video/")) {
+              finalAudioPath = dl.path;
+              finalExt = "m4a";
+              finalMime = "audio/mp4";
+            }
+          }
+        } else {
+          finalAudioPath = dl.path;
+          finalExt = "mp3";
+          finalMime = "audio/mpeg";
         }
-      } catch (err) {
-        console.warn("Audio streaming delivery error:", err.message);
+      } catch (dlErr) {
+        console.warn(`[AUDIO FETCH NOTICE] Direct audioUrl unusable (${dlErr.message}), switching to video/yt-dlp extraction...`);
       }
+    }
 
-      // Fallback: send directly via Telegram sendAudio URL
+    // 3. Guaranteed Audio Extraction Fallback: Extract clean MP3 from videoBuffer or media.videoUrl via ffmpeg
+    if (!finalAudioPath && videoBuffer && videoBuffer.byteLength > 1000 && videoBuffer.byteLength < 95 * 1024 * 1024) {
+      try {
+        const tmpVid = registerTemp(path.join(os.tmpdir(), `omni_vbuf_${Date.now()}_${Math.random().toString(36).slice(2, 7)}.mp4`));
+        await fs.promises.writeFile(tmpVid, videoBuffer);
+        const mp3Out = registerTemp(path.join(os.tmpdir(), `omni_vbuf_mp3_${Date.now()}_${Math.random().toString(36).slice(2, 7)}.mp3`));
+        await convertMediaToMp3File(tmpVid, mp3Out, false);
+        finalAudioPath = mp3Out;
+        finalExt = "mp3";
+        finalMime = "audio/mpeg";
+        console.log(`[AUDIO EXTRACT] Extracted MP3 from video buffer (${fs.statSync(finalAudioPath).size} bytes)`);
+      } catch (bufConvErr) {
+        console.warn("[AUDIO BUFFER EXTRACT NOTICE]:", bufConvErr.message);
+      }
+    }
+
+    if (!finalAudioPath && media?.videoUrl && media.videoUrl.startsWith("http")) {
+      // Download the video stream locally (more reliable across redirects/headers than ffmpeg direct HTTP) and extract MP3
+      try {
+        const vidDl = await downloadVerifiedTempMedia(media.videoUrl, mediaHeaders, "omni_vid4aud", 95 * 1024 * 1024);
+        registerTemp(vidDl.path);
+        const mp3Out = registerTemp(path.join(os.tmpdir(), `omni_vid_mp3_${Date.now()}_${Math.random().toString(36).slice(2, 7)}.mp3`));
+        await convertMediaToMp3File(vidDl.path, mp3Out, false);
+        finalAudioPath = mp3Out;
+        finalExt = "mp3";
+        finalMime = "audio/mpeg";
+        console.log(`[AUDIO EXTRACT] Extracted MP3 from downloaded video (${fs.statSync(finalAudioPath).size} bytes)`);
+      } catch (vidExtractErr) {
+        console.warn("[AUDIO VIDEO-FILE EXTRACT NOTICE]:", vidExtractErr.message);
+        // Try ffmpeg directly against URL in case video exceeded local buffer or streamed better natively
+        try {
+          const mp3Out = registerTemp(path.join(os.tmpdir(), `omni_url_mp3_${Date.now()}_${Math.random().toString(36).slice(2, 7)}.mp3`));
+          await convertMediaToMp3File(media.videoUrl, mp3Out, true, mediaHeaders);
+          finalAudioPath = mp3Out;
+          finalExt = "mp3";
+          finalMime = "audio/mpeg";
+          console.log(`[AUDIO EXTRACT] Extracted MP3 directly from videoUrl via ffmpeg`);
+        } catch (directFfErr) {
+          console.warn("[AUDIO DIRECT FFMPEG NOTICE]:", directFfErr.message);
+        }
+      }
+    }
+
+    // 4. Last-resort yt-dlp audio extraction for TikTok/Social URLs if all above failed
+    if (!finalAudioPath) {
+      try {
+        const ytdlpTemplate = path.join(os.tmpdir(), `omni_ytdlp_${Date.now()}_${Math.random().toString(36).slice(2, 7)}.%(ext)s`);
+        const expectedMp3 = ytdlpTemplate.replace(".%(ext)s", ".mp3");
+        registerTemp(expectedMp3);
+        await execFileAsync("yt-dlp", [
+          "--no-warnings",
+          "--no-playlist",
+          "-x",
+          "--audio-format", "mp3",
+          "--audio-quality", "0",
+          "-o", ytdlpTemplate,
+          url
+        ], { timeout: 60000 });
+        if (fs.existsSync(expectedMp3) && fs.statSync(expectedMp3).size >= 2048) {
+          finalAudioPath = expectedMp3;
+          finalExt = "mp3";
+          finalMime = "audio/mpeg";
+          console.log(`[AUDIO EXTRACT] Extracted MP3 via yt-dlp (${fs.statSync(finalAudioPath).size} bytes)`);
+        }
+      } catch (ytdlpErr) {
+        console.warn("[AUDIO YT-DLP FALLBACK NOTICE]:", ytdlpErr.message);
+      }
+    }
+
+    const audioFilename = formatOmniStreamFilename(platformName, cleanFilenameBase, finalExt);
+    let audioCaption = `🎵 <b>${escapeHtml(captionTitle)}</b>\n\n` +
+      `👤 <b>Artist/Creator:</b> ${escapeHtml(captionAuthor)}\n` +
+      `📻 <b>Format:</b> High Quality Audio (${finalExt.toUpperCase()})\n` +
+      `🌐 <b>Platform:</b> ${escapeHtml(platformName)}\n\n` +
+      `⚡ <i>Audio track extracted via OmniStream Bot (@OmniStream34_bot)</i>`;
+    if (audioCaption.length > 1000) {
+      audioCaption = `🎵 <b>${escapeHtml(captionTitle.slice(0, 120))}</b>\n📻 <b>Format:</b> ${finalExt.toUpperCase()} • ${escapeHtml(platformName)}\n⚡ <i>@OmniStream34_bot</i>`;
+    }
+
+    // 5. Upload verified local audio file via InputFile.fromPath (exact Content-Length, zero 0-byte failures)
+    if (finalAudioPath && fs.existsSync(finalAudioPath)) {
+      const audioInput = InputFile.fromPath(finalAudioPath, audioFilename, finalMime);
+      const aRes = await sendTgAudio(chatId, audioInput, audioFilename, audioCaption, displayAudioTitle, displayAudioAuthor, audioMarkup, media?.duration);
+      if (aRes && aRes.ok) {
+        console.log(`[DELIVERED AUDIO] Audio file sent to ${chatId} (${finalExt}, ${fs.statSync(finalAudioPath).size} bytes)`);
+        return true;
+      }
+      console.warn("[AUDIO DELIVERY] sendTgAudio failed:", aRes?.description || aRes?.error);
+
+      // Fallback: send as document if sendAudio rejected chat/metadata
+      const docInput = InputFile.fromPath(finalAudioPath, audioFilename, finalMime);
+      const dRes = await sendTgDocument(chatId, docInput, audioFilename, audioCaption, audioMarkup);
+      if (dRes && dRes.ok) {
+        console.log(`[DELIVERED AUDIO DOC] Audio sent as document fallback to ${chatId}`);
+        return true;
+      }
+      console.warn("[AUDIO DELIVERY] sendTgDocument fallback failed:", dRes?.description || dRes?.error);
+    }
+
+    // 6. Final fallback: Direct Telegram sendAudio URL (only if audioUrl wasn't the raw videoUrl)
+    if (audioUrl && typeof audioUrl === "string" && audioUrl.startsWith("http") && audioUrl !== media?.videoUrl) {
       try {
         const urlRes = await callTg("sendAudio", {
           chat_id: chatId,
           audio: audioUrl,
           caption: audioCaption,
           parse_mode: "HTML",
-          title: safeTitle,
-          performer: media?.author || platformName,
+          title: displayAudioTitle.slice(0, 64),
+          performer: displayAudioAuthor.slice(0, 64),
           reply_markup: audioMarkup
         });
         if (urlRes && urlRes.ok) {
           console.log(`[DELIVERED AUDIO] Audio URL sent to ${chatId}`);
           return true;
         }
+        console.warn("[AUDIO DELIVERY] Direct URL sendAudio rejected:", urlRes?.description || urlRes?.error);
       } catch (urlErr) {
         console.warn("Audio URL delivery error:", urlErr.message);
       }
     }
-
-    // 3. Fallback: If videoBuffer was provided from direct in-memory file (e.g. TeraBox), deliver audio container
-    if (videoBuffer && videoBuffer.byteLength > 1000 && videoBuffer.byteLength < 48 * 1024 * 1024) {
-      try {
-        const aRes = await sendTgAudio(chatId, videoBuffer, audioFilename, audioCaption, safeTitle, media?.author || platformName, audioMarkup);
-        if (aRes && aRes.ok) {
-          console.log(`[DELIVERED AUDIO] Media container audio sent to ${chatId}`);
-          return true;
-        }
-      } catch (bufErr) {
-        console.warn("VideoBuffer audio fallback error:", bufErr.message);
-      }
-    }
   } catch (err) {
     console.error("deliverAudioTrack error:", err.message);
+  } finally {
+    for (const f of tempFilesToCleanup) {
+      if (f && fs.existsSync(f)) {
+        try { fs.unlinkSync(f); } catch (_) {}
+      }
+    }
   }
   return false;
 }
@@ -3240,7 +3480,7 @@ async function processMediaUrl(rawUrl, chatId, progressMsgId, userId) {
   saveDatabase();
 
   try {
-    if (lower.includes("tiktok.com") || lower.includes("douyin.com")) {
+    if (lower.includes("tiktok.com") || lower.includes("douyin.com") || lower.includes("tiktokv.com")) {
       media = await resolveTikTok(url);
       if (!media || !media.videoUrl) {
         console.log(`[TIKTOK FAILOVER] resolveTikTok exhausted, trying resolveCobalt for: ${url}`);
