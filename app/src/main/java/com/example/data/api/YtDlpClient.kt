@@ -49,14 +49,14 @@ class YtDlpClient(
     )
 
     companion object {
-        const val PRIMARY_COBALT_API_URL = "https://cobalt-latest-a04h.onrender.com"
+        const val PRIMARY_COBALT_API_URL = "https://omnistream-api.alexraselchodhury.workers.dev"
         const val PRIMARY_RENDER_COBALT_URL = "https://cobalt-latest-a04h.onrender.com"
         const val RENDER_MIRROR_COBALT_URL = "https://cobalt-latest-a04h.onrender.com"
         const val WORKER_BACKUP_COBALT_URL = "https://omnistream-api.alexraselchodhury.workers.dev"
 
         private val ACTIVE_COBALT_HOSTS = listOf(
             PRIMARY_COBALT_API_URL,
-            WORKER_BACKUP_COBALT_URL
+            RENDER_MIRROR_COBALT_URL
         )
 
         private const val CACHE_TTL_MS = 5 * 60 * 1000L
@@ -192,6 +192,7 @@ class YtDlpClient(
     suspend fun warmUpConnections() = withContext(Dispatchers.IO) {
         val warmUrls = listOf(
             PRIMARY_COBALT_API_URL,
+            RENDER_MIRROR_COBALT_URL,
             "https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v=dQw4w9WgXcQ&format=json"
         )
         coroutineScope {
@@ -815,9 +816,9 @@ class YtDlpClient(
         }
 
         val activeHosts = listOf(
-            PRIMARY_COBALT_API_URL,
             effectiveBaseUrl,
-            WORKER_BACKUP_COBALT_URL
+            PRIMARY_COBALT_API_URL,
+            RENDER_MIRROR_COBALT_URL
         )
             .filter { !it.contains("co.wuk.sh") && !it.contains("kwiatekm") && !it.contains("api.server.ovh") && !it.contains("api.cobalt.tools") }
             .distinct()
@@ -831,7 +832,7 @@ class YtDlpClient(
         val audioDeferred = async(Dispatchers.IO) {
             raceCobaltStream(
                 targetUrl = trimmedUrl,
-                preferredHosts = listOf(PRIMARY_COBALT_API_URL),
+                preferredHosts = activeHosts,
                 downloadMode = "audio",
                 timeoutMs = 2500L
             )?.first
@@ -1716,7 +1717,7 @@ class YtDlpClient(
         val cobaltDeferred = async(Dispatchers.IO) {
             raceCobaltStream(
                 targetUrl = canonicalUrl,
-                preferredHosts = listOf(PRIMARY_COBALT_API_URL),
+                preferredHosts = ACTIVE_COBALT_HOSTS,
                 videoQuality = "720",
                 downloadMode = "auto",
                 timeoutMs = 3500L
@@ -1976,7 +1977,7 @@ class YtDlpClient(
                 {
                     raceCobaltStream(
                         targetUrl = canonicalUrl,
-                        preferredHosts = listOf(PRIMARY_COBALT_API_URL),
+                        preferredHosts = ACTIVE_COBALT_HOSTS,
                         videoQuality = requestedQuality,
                         downloadMode = if (isAudio) "audio" else "auto",
                         timeoutMs = 5000L
@@ -2747,7 +2748,7 @@ class YtDlpClient(
         val cobaltVideoDeferred = async(Dispatchers.IO) {
             raceCobaltStream(
                 targetUrl = targetUrl,
-                preferredHosts = listOf(PRIMARY_COBALT_API_URL),
+                preferredHosts = ACTIVE_COBALT_HOSTS,
                 videoQuality = "720",
                 downloadMode = "auto",
                 timeoutMs = 3800L
@@ -2757,7 +2758,7 @@ class YtDlpClient(
         val cobaltAudioDeferred = async(Dispatchers.IO) {
             raceCobaltStream(
                 targetUrl = targetUrl,
-                preferredHosts = listOf(PRIMARY_COBALT_API_URL),
+                preferredHosts = ACTIVE_COBALT_HOSTS,
                 downloadMode = "audio",
                 timeoutMs = 3500L
             )?.first

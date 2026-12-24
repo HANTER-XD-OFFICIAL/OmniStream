@@ -2029,8 +2029,8 @@ async function getTikTokOEmbed(targetUrl) {
 
 async function resolveTikTokViaCobalt(tUrl) {
   const cobaltHosts = [
-    "https://cobalt-latest-a04h.onrender.com",
     "https://omnistream-api.alexraselchodhury.workers.dev",
+    "https://cobalt-latest-a04h.onrender.com",
     "https://cobalt-kh9d.onrender.com"
   ];
   return await Promise.any(cobaltHosts.map(async (host) => {
@@ -2205,8 +2205,8 @@ async function resolveTikTok(rawUrl) {
 
 // 2. Cobalt Multi-Host Resolver (Instagram, Facebook, Twitter, Reddit) - Active Hosts Only
 const COBALT_HOSTS = [
-  "https://cobalt-latest-a04h.onrender.com",
   "https://omnistream-api.alexraselchodhury.workers.dev",
+  "https://cobalt-latest-a04h.onrender.com",
   "https://cobalt-kh9d.onrender.com"
 ];
 

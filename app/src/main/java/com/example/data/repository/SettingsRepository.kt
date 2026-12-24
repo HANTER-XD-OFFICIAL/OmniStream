@@ -8,7 +8,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 data class AppSettings(
-    val customApiUrl: String = "https://cobalt-latest-a04h.onrender.com",
+    val customApiUrl: String = "https://omnistream-api.alexraselchodhury.workers.dev",
     val authToken: String = "",
     val defaultVideoQuality: String = "4K 60 FPS",
     val defaultAudioFormat: String = "MP3 320 kbps",
@@ -32,12 +32,25 @@ class SettingsRepository(context: Context) {
     val settings: StateFlow<AppSettings> = _settings.asStateFlow()
 
     private fun loadSettings(): AppSettings {
-        val savedUrl = prefs.getString("custom_api_url", "https://cobalt-latest-a04h.onrender.com")
-        val effectiveUrl = if (savedUrl.isNullOrBlank() || savedUrl.contains(".local") || savedUrl.contains("192.168.") || savedUrl.contains("muddy-scene-0ff7") || savedUrl == "https://omnistream-api.alexraselchodhury.workers.dev") {
-            prefs.edit().putString("custom_api_url", "https://cobalt-latest-a04h.onrender.com").apply()
-            "https://cobalt-latest-a04h.onrender.com"
+        val officialWorkerUrl = "https://omnistream-api.alexraselchodhury.workers.dev"
+        val rawSavedUrl = prefs.getString("custom_api_url", officialWorkerUrl)?.trim()?.trimEnd('/')
+        val migratedToOfficialWorker = prefs.getBoolean("migrated_official_worker_v4", false)
+        val shouldResetToOfficial = rawSavedUrl.isNullOrBlank() ||
+            rawSavedUrl.contains(".local") ||
+            rawSavedUrl.contains("192.168.") ||
+            rawSavedUrl.contains("muddy-scene-0ff7") ||
+            (!migratedToOfficialWorker && rawSavedUrl == "https://cobalt-latest-a04h.onrender.com")
+        val effectiveUrl = if (shouldResetToOfficial) {
+            prefs.edit()
+                .putString("custom_api_url", officialWorkerUrl)
+                .putBoolean("migrated_official_worker_v4", true)
+                .apply()
+            officialWorkerUrl
         } else {
-            savedUrl
+            if (!migratedToOfficialWorker) {
+                prefs.edit().putBoolean("migrated_official_worker_v4", true).apply()
+            }
+            rawSavedUrl
         }
         return AppSettings(
             customApiUrl = effectiveUrl,
@@ -84,23 +97,28 @@ class SettingsRepository(context: Context) {
     }
 
     fun updateSettings(newSettings: AppSettings) {
+        val cleanUrl = newSettings.customApiUrl.trim().trimEnd('/').ifBlank {
+            "https://omnistream-api.alexraselchodhury.workers.dev"
+        }
+        val normalized = newSettings.copy(customApiUrl = cleanUrl)
         prefs.edit().apply {
-            putString("custom_api_url", newSettings.customApiUrl)
-            putString("auth_token", newSettings.authToken)
-            putString("default_video_quality", newSettings.defaultVideoQuality)
-            putString("default_audio_format", newSettings.defaultAudioFormat)
-            putBoolean("embed_subtitles", newSettings.embedSubtitles)
-            putBoolean("embed_thumbnail", newSettings.embedThumbnail)
-            putString("extra_cli_flags", newSettings.extraCliFlags)
-            putInt("max_concurrent", newSettings.maxConcurrentDownloads)
-            putString("telegram_bot_token", newSettings.telegramBotToken)
-            putString("telegram_bot_username", newSettings.telegramBotUsername)
-            putString("telegram_bot_name", newSettings.telegramBotName)
-            putString("telegram_chat_id", newSettings.telegramChatId)
-            putBoolean("telegram_sync_enabled", newSettings.telegramSyncEnabled)
-            putString("worker_api_secret", newSettings.workerApiSecret)
+            putString("custom_api_url", normalized.customApiUrl)
+            putBoolean("migrated_official_worker_v4", true)
+            putString("auth_token", normalized.authToken)
+            putString("default_video_quality", normalized.defaultVideoQuality)
+            putString("default_audio_format", normalized.defaultAudioFormat)
+            putBoolean("embed_subtitles", normalized.embedSubtitles)
+            putBoolean("embed_thumbnail", normalized.embedThumbnail)
+            putString("extra_cli_flags", normalized.extraCliFlags)
+            putInt("max_concurrent", normalized.maxConcurrentDownloads)
+            putString("telegram_bot_token", normalized.telegramBotToken)
+            putString("telegram_bot_username", normalized.telegramBotUsername)
+            putString("telegram_bot_name", normalized.telegramBotName)
+            putString("telegram_chat_id", normalized.telegramChatId)
+            putBoolean("telegram_sync_enabled", normalized.telegramSyncEnabled)
+            putString("worker_api_secret", normalized.workerApiSecret)
             apply()
         }
-        _settings.value = newSettings
+        _settings.value = normalized
     }
 }

@@ -701,21 +701,22 @@ fun ApiSettingsScreen(
                             .horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
+                        val normalizedApiUrl = apiUrl.trim().trimEnd('/')
                         PresetChip(
                             label = "Cloudflare Worker (Recommended)",
-                            isActive = apiUrl.trim() == "https://omnistream-api.alexraselchodhury.workers.dev"
+                            isActive = normalizedApiUrl == "https://omnistream-api.alexraselchodhury.workers.dev"
                         ) {
                             apiUrl = "https://omnistream-api.alexraselchodhury.workers.dev"
                         }
                         PresetChip(
                             label = "Render VIP Mirror",
-                            isActive = apiUrl.trim() == "https://cobalt-latest-a04h.onrender.com"
+                            isActive = normalizedApiUrl == "https://cobalt-latest-a04h.onrender.com"
                         ) {
                             apiUrl = "https://cobalt-latest-a04h.onrender.com"
                         }
                         PresetChip(
                             label = "Cobalt Official",
-                            isActive = apiUrl.trim() == "https://api.cobalt.tools"
+                            isActive = normalizedApiUrl == "https://api.cobalt.tools"
                         ) {
                             apiUrl = "https://api.cobalt.tools"
                         }
@@ -1461,7 +1462,7 @@ fun ApiSettingsScreen(
                     val manualTokenClean = manualBotToken.trim()
                     val tokenToSave = if (manualTokenClean.isNotBlank()) manualTokenClean else currentSettings.telegramBotToken
                     val newSettings = AppSettings(
-                        customApiUrl = apiUrl.trim(),
+                        customApiUrl = apiUrl.trim().trimEnd('/'),
                         authToken = authToken.trim(),
                         defaultVideoQuality = selectedVideoQuality,
                         defaultAudioFormat = selectedAudioFormat,

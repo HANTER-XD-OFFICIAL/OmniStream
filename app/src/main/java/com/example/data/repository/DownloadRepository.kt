@@ -200,7 +200,11 @@ class DownloadRepository(
                 val candidateUrls = mutableListOf<String>()
 
                 // Check if this is a YouTube stream (or unresolved / Invidious stream), resolve the direct download URL
-                val isAlreadyCobaltTunnel = primaryUrl.contains("cobalt-latest-a04h.onrender.com/tunnel", ignoreCase = true) ||
+                val isAlreadyCobaltTunnel = primaryUrl.contains("omnistream-api.alexraselchodhury.workers.dev/tunnel", ignoreCase = true) ||
+                        primaryUrl.contains("omnistream-api.alexraselchodhury.workers.dev/stream", ignoreCase = true) ||
+                        primaryUrl.contains("cobalt-kh9d.onrender.com/tunnel", ignoreCase = true) ||
+                        primaryUrl.contains("cobalt-kh9d.onrender.com/stream", ignoreCase = true) ||
+                        primaryUrl.contains("cobalt-latest-a04h.onrender.com/tunnel", ignoreCase = true) ||
                         primaryUrl.contains("cobalt-latest-a04h.onrender.com/stream", ignoreCase = true)
                 val isYouTubeStream = !isAlreadyCobaltTunnel && (
                         primaryUrl.startsWith("yt_loader:") ||
