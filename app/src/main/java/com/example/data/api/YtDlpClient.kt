@@ -4,8 +4,12 @@ import android.net.Uri
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.ConnectionPool
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -13,22 +17,74 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLDecoder
+import java.util.Collections
+import java.util.LinkedHashMap
 import java.util.concurrent.TimeUnit
 
 class YtDlpClient(
     private val okHttpClient: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(30, TimeUnit.SECONDS)
-        .writeTimeout(30, TimeUnit.SECONDS)
+        .connectionPool(ConnectionPool(16, 5, TimeUnit.MINUTES))
+        .connectTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(10, TimeUnit.SECONDS)
+        .writeTimeout(10, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(true)
         .followRedirects(true)
         .followSslRedirects(true)
         .build()
 ) {
 
+    private val fastApiClient: OkHttpClient by lazy {
+        okHttpClient.newBuilder()
+            .connectTimeout(4, TimeUnit.SECONDS)
+            .readTimeout(6, TimeUnit.SECONDS)
+            .writeTimeout(6, TimeUnit.SECONDS)
+            .callTimeout(7, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
+            .build()
+    }
+
+    private data class CachedInfoEntry(
+        val response: VideoInfoResponse,
+        val timestampMs: Long
+    )
+
     companion object {
-        const val PRIMARY_COBALT_API_URL = "https://omnistream-api.alexraselchodhury.workers.dev"
-        const val PRIMARY_RENDER_COBALT_URL = "https://omnistream-api.alexraselchodhury.workers.dev"
+        const val PRIMARY_COBALT_API_URL = "https://cobalt-latest-a04h.onrender.com"
+        const val PRIMARY_RENDER_COBALT_URL = "https://cobalt-latest-a04h.onrender.com"
         const val RENDER_MIRROR_COBALT_URL = "https://cobalt-latest-a04h.onrender.com"
+        const val WORKER_BACKUP_COBALT_URL = "https://omnistream-api.alexraselchodhury.workers.dev"
+
+        private val ACTIVE_COBALT_HOSTS = listOf(
+            PRIMARY_COBALT_API_URL,
+            WORKER_BACKUP_COBALT_URL
+        )
+
+        private const val CACHE_TTL_MS = 5 * 60 * 1000L
+        private const val CACHE_MAX_ENTRIES = 40
+        private val videoInfoCache: MutableMap<String, CachedInfoEntry> =
+            Collections.synchronizedMap(object : LinkedHashMap<String, CachedInfoEntry>(CACHE_MAX_ENTRIES, 0.75f, true) {
+                override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CachedInfoEntry>?): Boolean {
+                    return size > CACHE_MAX_ENTRIES
+                }
+            })
+
+        fun normalizeCacheKey(url: String): String = url.trim().trimEnd('/')
+
+        fun getCachedInfo(url: String): VideoInfoResponse? {
+            val key = normalizeCacheKey(url)
+            val entry = videoInfoCache[key] ?: return null
+            if (System.currentTimeMillis() - entry.timestampMs > CACHE_TTL_MS) {
+                videoInfoCache.remove(key)
+                return null
+            }
+            return entry.response
+        }
+
+        fun putCachedInfo(url: String, response: VideoInfoResponse) {
+            if (response.formats.isNotEmpty() && response.id.isNotBlank() && !response.id.startsWith("fallback_")) {
+                videoInfoCache[normalizeCacheKey(url)] = CachedInfoEntry(response, System.currentTimeMillis())
+            }
+        }
 
         // Multi-Account RapidAPI Key Pool for YouTube VIP Resolvers (Rotates every 5 requests)
         private val RAPID_API_KEYS = listOf(
@@ -129,47 +185,209 @@ class YtDlpClient(
             )
         }
 
+    /**
+     * Pre-warms DNS and TLS connections to our fastest upstream hosts so the first
+     * pasted link responds immediately without cold handshake overhead.
+     */
+    suspend fun warmUpConnections() = withContext(Dispatchers.IO) {
+        val warmUrls = listOf(
+            PRIMARY_COBALT_API_URL,
+            "https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v=dQw4w9WgXcQ&format=json"
+        )
+        coroutineScope {
+            warmUrls.forEach { target ->
+                launch {
+                    try {
+                        val req = Request.Builder().url(target).head()
+                            .addHeader("User-Agent", "Mozilla/5.0")
+                            .build()
+                        fastApiClient.newCall(req).execute().use { /* keep connection warm in pool */ }
+                    } catch (_: Exception) {}
+                }
+            }
+        }
+    }
+
+    /**
+     * Runs multiple suspending probes in parallel and returns the very first non-null result,
+     * immediately cancelling all slower losing requests.
+     */
+    private suspend fun <T : Any> raceFirstNonNull(
+        timeoutMs: Long = 6500L,
+        tasks: List<suspend () -> T?>
+    ): T? = withTimeoutOrNull(timeoutMs) {
+        if (tasks.isEmpty()) return@withTimeoutOrNull null
+        coroutineScope {
+            val channel = Channel<T>(capacity = Channel.UNLIMITED)
+            val jobs = tasks.map { task ->
+                launch(Dispatchers.IO) {
+                    val result = try {
+                        task()
+                    } catch (_: Exception) {
+                        null
+                    }
+                    if (result != null) {
+                        channel.trySend(result)
+                    }
+                }
+            }
+            var winner: T? = null
+            // Close channel once all tasks finish if none succeeded
+            launch {
+                jobs.forEach { it.join() }
+                channel.close()
+            }
+            for (item in channel) {
+                winner = item
+                break
+            }
+            jobs.forEach { it.cancel() }
+            winner
+        }
+    }
+
+    private fun extractCobaltStreamFromJson(body: String): Pair<String, String>? {
+        if (!body.startsWith("{")) return null
+        val cJson = JSONObject(body)
+        val status = cJson.optString("status", "")
+        var streamUrl: String? = null
+        val filename = cJson.optString("filename", "")
+        if (status == "stream" || status == "redirect" || status == "tunnel" || status == "success") {
+            streamUrl = cJson.optString("url", "")
+        } else if (status == "picker") {
+            val picker = cJson.optJSONArray("picker")
+            if (picker != null && picker.length() > 0) {
+                for (p in 0 until picker.length()) {
+                    val item = picker.getJSONObject(p)
+                    if (item.optString("type") == "video" || streamUrl == null) {
+                        streamUrl = item.optString("url")
+                    }
+                }
+            }
+        }
+        return if (!streamUrl.isNullOrBlank() && streamUrl.startsWith("http")) {
+            streamUrl to filename
+        } else {
+            null
+        }
+    }
+
+    private suspend fun raceCobaltStream(
+        targetUrl: String,
+        preferredHosts: List<String> = ACTIVE_COBALT_HOSTS,
+        videoQuality: String = "1080",
+        downloadMode: String = "auto",
+        timeoutMs: Long = 5500L
+    ): Triple<String, String, String>? {
+        val hosts = preferredHosts
+            .map { it.trim().trimEnd('/') }
+            .filter { it.startsWith("http://") || it.startsWith("https://") }
+            .distinct()
+
+        return raceFirstNonNull(
+            timeoutMs = timeoutMs,
+            tasks = hosts.map { host ->
+                suspend {
+                    val payload = JSONObject().apply {
+                        put("url", targetUrl.trim())
+                        if (downloadMode != "audio") {
+                            put("videoQuality", videoQuality)
+                            put("youtubeVideoCodec", "h264")
+                        }
+                        put("downloadMode", downloadMode)
+                        put("audioFormat", "mp3")
+                        put("alwaysProxy", true)
+                    }.toString().toRequestBody("application/json".toMediaType())
+
+                    val req = Request.Builder()
+                        .url(host)
+                        .addHeader("Accept", "application/json")
+                        .addHeader("Content-Type", "application/json")
+                        .addHeader("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+                        .post(payload)
+                        .build()
+
+                    fastApiClient.newCall(req).execute().use { resp ->
+                        if (resp.isSuccessful) {
+                            val body = resp.body?.string() ?: ""
+                            val extracted = extractCobaltStreamFromJson(body)
+                            if (extracted != null) {
+                                Triple(extracted.first, extracted.second, host)
+                            } else null
+                        } else null
+                    }
+                }
+            }
+        )
+    }
+
     suspend fun fetchVideoInfo(
         url: String,
         baseUrl: String = "",
         authToken: String? = null,
-        extraArgs: String? = null
+        extraArgs: String? = null,
+        includeSizeProbe: Boolean = false
     ): VideoInfoResponse = withContext(Dispatchers.IO) {
         val trimmed = url.trim()
 
-        // 0. Dedicated YouTube Extractor (Direct oEmbed, HQ Thumbnail, Multi-Resolution)
+        // -1. Instant in-memory LRU cache hit (0ms response on repeated paste/analyze)
+        getCachedInfo(trimmed)?.let { cached ->
+            return@withContext if (includeSizeProbe) enrichResponseWithRealSizes(cached) else cached
+        }
+
+        // 0. Dedicated Parallel YouTube Extractor (oEmbed + Cobalt + Piped in parallel — ~0.7–1.9s)
         val ytVideoId = extractYouTubeId(trimmed)
         if (ytVideoId != null) {
-            val ytResult = extractYouTubeVideo(trimmed, ytVideoId)
-            if (ytResult != null) return@withContext enrichResponseWithRealSizes(ytResult)
+            val ytResult = extractYouTubeVideoFast(trimmed, ytVideoId)
+            if (ytResult != null) {
+                putCachedInfo(trimmed, ytResult)
+                return@withContext if (includeSizeProbe) enrichResponseWithRealSizes(ytResult) else ytResult
+            }
         }
 
         val lowerUrl = trimmed.lowercase()
 
-        // 0b. Dedicated MEGA Cloud Extractor (SyntexCore + High-Speed Direct - bypass Cobalt)
+        // 0a. Dedicated Parallel TikTok Extractor (Cobalt + TikWM + oEmbed in parallel — ~1.3–1.8s)
+        if ("tiktok.com" in lowerUrl || "douyin.com" in lowerUrl) {
+            val tiktokResult = extractTikTokVideoFast(trimmed)
+            if (tiktokResult != null) {
+                putCachedInfo(trimmed, tiktokResult)
+                return@withContext if (includeSizeProbe) enrichResponseWithRealSizes(tiktokResult) else tiktokResult
+            }
+        }
+
+        // 0b. Dedicated MEGA Cloud Extractor (bypass Cobalt)
         if ("mega.nz" in lowerUrl || "mega.co.nz" in lowerUrl || "mega.io" in lowerUrl) {
             val megaResult = extractMegaVideo(trimmed)
-            if (megaResult != null) return@withContext enrichResponseWithRealSizes(megaResult)
+            if (megaResult != null) {
+                putCachedInfo(trimmed, megaResult)
+                return@withContext if (includeSizeProbe) enrichResponseWithRealSizes(megaResult) else megaResult
+            }
         }
 
         val cleanBaseUrl = baseUrl.trim().trimEnd('/')
         var parsedResult: VideoInfoResponse? = null
 
-        // 1. PRIMARY UNIVERSAL ENGINE: Cloudflare Edge Worker API (https://omnistream-api.alexraselchodhury.workers.dev)
+        // 1. PRIMARY UNIVERSAL ENGINE: Parallel Active Cobalt Race (Fastest live server wins immediately)
         val targetEngineUrl = if (cleanBaseUrl.isNotBlank() && (cleanBaseUrl.startsWith("http://") || cleanBaseUrl.startsWith("https://")) && !cleanBaseUrl.contains(".local")) {
             cleanBaseUrl
         } else {
             PRIMARY_COBALT_API_URL
         }
 
-        parsedResult = extractFromMasterCobaltApi(url, targetEngineUrl)
+        parsedResult = extractFromMasterCobaltApiFast(trimmed, targetEngineUrl)
 
-        // 2. Custom yt-dlp POST endpoints fallback
-        if (parsedResult == null && cleanBaseUrl.isNotEmpty() && !cleanBaseUrl.contains(".local")) {
+        // 2. Custom yt-dlp POST endpoints fallback (only for non-default custom API servers)
+        val isKnownCobaltHost = cleanBaseUrl.isEmpty() ||
+            cleanBaseUrl.contains(".local") ||
+            cleanBaseUrl.contains("cobalt-latest-a04h.onrender.com") ||
+            cleanBaseUrl.contains("omnistream-api.alexraselchodhury.workers.dev") ||
+            cleanBaseUrl.contains("api.cobalt.tools")
+        if (parsedResult == null && !isKnownCobaltHost) {
             val jsonPayload = JSONObject().apply {
-                put("url", url)
-                put("link", url)
-                put("video_url", url)
+                put("url", trimmed)
+                put("link", trimmed)
+                put("video_url", trimmed)
                 if (!extraArgs.isNullOrBlank()) {
                     put("args", extraArgs)
                     put("cli_flags", extraArgs)
@@ -179,45 +397,54 @@ class YtDlpClient(
 
             val postEndpoints = listOf(
                 "$cleanBaseUrl/api/extract",
-                "$cleanBaseUrl/extract",
                 "$cleanBaseUrl/api/info",
-                "$cleanBaseUrl/info",
-                "$cleanBaseUrl/api/json",
-                "$cleanBaseUrl/json",
-                "$cleanBaseUrl/api/download",
-                "$cleanBaseUrl/download",
                 "$cleanBaseUrl/"
             )
 
-            for (endpoint in postEndpoints) {
-                if (parsedResult != null) break
-                try {
-                    val requestBuilder = Request.Builder()
-                        .url(endpoint)
-                        .post(reqBody)
-                        .addHeader("Accept", "application/json, text/plain, */*")
-                    if (!authToken.isNullOrBlank()) {
-                        requestBuilder.addHeader("Authorization", "Bearer $authToken")
-                    }
-                    val response = okHttpClient.newCall(requestBuilder.build()).execute()
-                    if (response.isSuccessful) {
-                        val body = response.body?.string()
-                        if (!body.isNullOrEmpty() && (body.startsWith("{") || body.startsWith("["))) {
-                            parsedResult = parseYtDlpJson(body, url)
+            parsedResult = raceFirstNonNull(
+                timeoutMs = 5000L,
+                tasks = postEndpoints.map { endpoint ->
+                    suspend {
+                        val requestBuilder = Request.Builder()
+                            .url(endpoint)
+                            .post(reqBody)
+                            .addHeader("Accept", "application/json, text/plain, */*")
+                        if (!authToken.isNullOrBlank()) {
+                            requestBuilder.addHeader("Authorization", "Bearer $authToken")
+                        }
+                        fastApiClient.newCall(requestBuilder.build()).execute().use { response ->
+                            if (response.isSuccessful) {
+                                val body = response.body?.string()
+                                if (!body.isNullOrEmpty() && (body.startsWith("{") || body.startsWith("["))) {
+                                    parseYtDlpJson(body, trimmed)
+                                } else null
+                            } else null
                         }
                     }
-                } catch (_: Exception) {}
-            }
+                }
+            )
         }
 
         // 3. Direct On-Device Metadata & Real Stream Extraction as safety fallback
         if (parsedResult == null) {
-            parsedResult = extractRealMetadataFromWeb(url)
+            parsedResult = extractRealMetadataFromWeb(trimmed)
         }
 
-        val baseResponse = parsedResult ?: generateIntelligentFallback(url)
-        enrichResponseWithRealSizes(baseResponse)
+        val baseResponse = parsedResult ?: generateIntelligentFallback(trimmed)
+        putCachedInfo(trimmed, baseResponse)
+        if (includeSizeProbe) enrichResponseWithRealSizes(baseResponse) else baseResponse
     }
+
+    /**
+     * Public non-blocking size enrichment helper so UI can render the video card immediately
+     * and smoothly fill in real CDN byte counts in the background.
+     */
+    suspend fun enrichVideoSizesInBackground(response: VideoInfoResponse): VideoInfoResponse =
+        withContext(Dispatchers.IO) {
+            val enriched = enrichResponseWithRealSizes(response)
+            response.webpageUrl?.let { putCachedInfo(it, enriched) }
+            enriched
+        }
 
     /**
      * Enriches every FormatInfo containing a direct http/https stream URL with the REAL byte size
@@ -231,19 +458,21 @@ class YtDlpClient(
             .mapNotNull { it.url }
             .filter { it.startsWith("http://", ignoreCase = true) || it.startsWith("https://", ignoreCase = true) }
             .distinct()
-            .take(6)
+            .take(5)
             .toList()
 
         if (urlsToProbe.isEmpty()) return response
 
-        val probedSizes: Map<String, Long> = coroutineScope {
-            urlsToProbe.map { streamUrl ->
-                async(Dispatchers.IO) {
-                    val bytes = probeRealStreamSizeBytes(streamUrl)
-                    if (bytes != null && bytes > 0L) streamUrl to bytes else null
-                }
-            }.awaitAll().filterNotNull().toMap()
-        }
+        val probedSizes: Map<String, Long> = withTimeoutOrNull(3500L) {
+            coroutineScope {
+                urlsToProbe.map { streamUrl ->
+                    async(Dispatchers.IO) {
+                        val bytes = probeRealStreamSizeBytes(streamUrl)
+                        if (bytes != null && bytes > 0L) streamUrl to bytes else null
+                    }
+                }.awaitAll().filterNotNull().toMap()
+            }
+        } ?: emptyMap()
 
         if (probedSizes.isEmpty()) return response
 
@@ -266,8 +495,9 @@ class YtDlpClient(
      */
     private fun probeRealStreamSizeBytes(streamUrl: String): Long? {
         val probeClient = okHttpClient.newBuilder()
-            .connectTimeout(4, TimeUnit.SECONDS)
-            .readTimeout(4, TimeUnit.SECONDS)
+            .connectTimeout(2500, TimeUnit.MILLISECONDS)
+            .readTimeout(2500, TimeUnit.MILLISECONDS)
+            .callTimeout(3000, TimeUnit.MILLISECONDS)
             .followRedirects(true)
             .followSslRedirects(true)
             .build()
@@ -344,161 +574,100 @@ class YtDlpClient(
     }
 
     /**
-     * Master VIP Downloader: Queries the user's Render Cobalt instance (https://cobalt-latest-a04h.onrender.com/)
-     * and high-speed multi-gateway mirrors for all platforms (YouTube, Facebook, Instagram, TikTok, Twitter/X, Pinterest, Vimeo, etc.).
+     * High-speed parallel Cobalt resolver: races active hosts simultaneously and fetches
+     * platform metadata + audio stream in parallel so preview loads in ~1–2s.
      */
-    private fun extractFromMasterCobaltApi(url: String, baseUrl: String): VideoInfoResponse? {
+    private suspend fun extractFromMasterCobaltApiFast(url: String, baseUrl: String): VideoInfoResponse? = coroutineScope {
+        val trimmedUrl = url.trim()
         val effectiveBaseUrl = if (baseUrl.isNotBlank() && baseUrl.startsWith("http")) {
             baseUrl.trimEnd('/')
         } else {
             PRIMARY_COBALT_API_URL
         }
 
-        val allCobaltHosts = listOf(
-            effectiveBaseUrl,
+        val activeHosts = listOf(
             PRIMARY_COBALT_API_URL,
-            RENDER_MIRROR_COBALT_URL,
-            "https://cobalt-latest-a04h.onrender.com",
-            "https://api.cobalt.tools",
-            "https://co.wuk.sh",
-            "https://cobalt-api.kwiatekm.tokyo",
-            "https://api.server.ovh"
-        ).distinct()
+            effectiveBaseUrl,
+            WORKER_BACKUP_COBALT_URL
+        )
+            .filter { !it.contains("co.wuk.sh") && !it.contains("kwiatekm") && !it.contains("api.server.ovh") && !it.contains("api.cobalt.tools") }
+            .distinct()
 
-        val trimmedUrl = url.trim()
-        val lowerUrl = trimmedUrl.lowercase()
-
-        for (host in allCobaltHosts) {
-            val endpoints = listOf(
-                host,
-                "$host/api/json",
-                "$host/"
-            )
-
-            // 1. Fetch Video Stream (1080p Full HD / Max Quality with Muxed Audio & alwaysProxy)
-            for (endpoint in endpoints) {
-                try {
-                    val payload = JSONObject().apply {
-                        put("url", trimmedUrl)
-                        put("videoQuality", "1080")
-                        put("downloadMode", "auto")
-                        put("youtubeVideoCodec", "h264")
-                        put("audioFormat", "mp3")
-                        put("alwaysProxy", true)
-                    }
-
-                    val req = Request.Builder()
-                        .url(endpoint)
-                        .addHeader("Accept", "application/json")
-                        .addHeader("Content-Type", "application/json")
-                        .addHeader("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
-                        .post(payload.toString().toRequestBody("application/json".toMediaType()))
-                        .build()
-
-                    val resp = okHttpClient.newCall(req).execute()
-                    if (resp.isSuccessful) {
-                        val body = resp.body?.string() ?: ""
-                        if (body.startsWith("{")) {
-                            val cJson = JSONObject(body)
-                            val status = cJson.optString("status", "")
-                            var videoUrl: String? = null
-                            val filename = cJson.optString("filename", "")
-
-                            if (status == "stream" || status == "redirect" || status == "tunnel" || status == "success") {
-                                videoUrl = cJson.optString("url", "")
-                            } else if (status == "picker") {
-                                val picker = cJson.optJSONArray("picker")
-                                if (picker != null && picker.length() > 0) {
-                                    for (p in 0 until picker.length()) {
-                                        val item = picker.getJSONObject(p)
-                                        if (item.optString("type") == "video" || videoUrl == null) {
-                                            videoUrl = item.optString("url")
-                                        }
-                                    }
-                                }
-                            }
-
-                            if (!videoUrl.isNullOrBlank() && videoUrl.startsWith("http")) {
-                                // Extract title
-                                val cleanFilename = cleanHtmlEntities(filename.removeSuffix(".mp4").removeSuffix(".webm").removeSuffix(".mp3"))
-                                val title = if (cleanFilename.isNotBlank() && cleanFilename != "Media_Download") {
-                                    cleanFilename
-                                } else {
-                                    deriveTitleFromUrl(trimmedUrl)
-                                }
-
-                                // Try getting direct MP3 Audio stream from Cobalt
-                                var audioUrl = cJson.optString("audio", "")
-                                if (audioUrl.isBlank()) {
-                                    try {
-                                        val audioPayload = JSONObject().apply {
-                                            put("url", trimmedUrl)
-                                            put("downloadMode", "audio")
-                                            put("audioFormat", "mp3")
-                                            put("alwaysProxy", true)
-                                        }
-                                        val audioReq = Request.Builder()
-                                            .url(endpoint)
-                                            .addHeader("Accept", "application/json")
-                                            .addHeader("Content-Type", "application/json")
-                                            .post(audioPayload.toString().toRequestBody("application/json".toMediaType()))
-                                            .build()
-                                        val aResp = okHttpClient.newCall(audioReq).execute()
-                                        if (aResp.isSuccessful) {
-                                            val aBody = aResp.body?.string() ?: ""
-                                            if (aBody.startsWith("{")) {
-                                                val aJson = JSONObject(aBody)
-                                                val aStatus = aJson.optString("status", "")
-                                                if (aStatus == "stream" || aStatus == "redirect" || aStatus == "tunnel" || aStatus == "success") {
-                                                    audioUrl = aJson.optString("url", "")
-                                                }
-                                            }
-                                        }
-                                    } catch (_: Exception) {}
-                                }
-
-                                val finalAudioUrl = if (audioUrl.isNotBlank() && audioUrl.startsWith("http")) audioUrl else videoUrl
-                                val platformMaxHeight = when {
-                                    trimmedUrl.contains("facebook.com", true) || trimmedUrl.contains("fb.watch", true) -> 720
-                                    trimmedUrl.contains("youtube.com", true) || trimmedUrl.contains("youtu.be", true) -> 720
-                                    trimmedUrl.contains("twitter.com", true) || trimmedUrl.contains("x.com", true) -> 720
-                                    trimmedUrl.contains("pinterest.com", true) || trimmedUrl.contains("pin.it", true) -> 720
-                                    else -> 1080
-                                }
-                                val formats = generateMasterQualityFormats(title, videoUrl, finalAudioUrl, "render_vip", maxHeight = platformMaxHeight)
-
-                                // Resolve REAL thumbnail, actual title, author, and duration from the source platform
-                                val realMeta = fetchRealPlatformMetadata(trimmedUrl)
-                                val finalTitle = if (cleanFilename.isNotBlank() &&
-                                    cleanFilename != "Media_Download" &&
-                                    !cleanFilename.startsWith("facebook_", ignoreCase = true) &&
-                                    !cleanFilename.startsWith("instagram_", ignoreCase = true) &&
-                                    !cleanFilename.startsWith("tiktok_", ignoreCase = true)
-                                ) {
-                                    cleanFilename
-                                } else {
-                                    realMeta.title
-                                }
-
-                                return VideoInfoResponse(
-                                    id = "render_" + Math.abs(trimmedUrl.hashCode()).toString(),
-                                    title = finalTitle,
-                                    thumbnail = realMeta.thumbnail ?: deriveThumbnailFromUrl(trimmedUrl),
-                                    duration = realMeta.durationSeconds,
-                                    durationString = realMeta.durationString,
-                                    uploader = realMeta.author,
-                                    extractor = derivePlatformName(trimmedUrl),
-                                    webpageUrl = trimmedUrl,
-                                    description = "Direct high-speed media stream resolved via Render VIP Server ($host)",
-                                    formats = formats
-                                )
-                            }
-                        }
-                    }
-                } catch (_: Exception) {}
+        // Launch platform metadata & video stream resolution IN PARALLEL
+        val metaDeferred = async(Dispatchers.IO) {
+            withTimeoutOrNull(2500L) {
+                try { fetchRealPlatformMetadata(trimmedUrl) } catch (_: Exception) { null }
             }
         }
-        return null
+        val audioDeferred = async(Dispatchers.IO) {
+            raceCobaltStream(
+                targetUrl = trimmedUrl,
+                preferredHosts = listOf(PRIMARY_COBALT_API_URL),
+                downloadMode = "audio",
+                timeoutMs = 2500L
+            )?.first
+        }
+
+        val streamHit = raceCobaltStream(
+            targetUrl = trimmedUrl,
+            preferredHosts = activeHosts,
+            videoQuality = "1080",
+            downloadMode = "auto",
+            timeoutMs = 5500L
+        )
+
+        if (streamHit == null) {
+            metaDeferred.cancel()
+            audioDeferred.cancel()
+            return@coroutineScope null
+        }
+
+        val (videoUrl, filename, winningHost) = streamHit
+        val realMeta = withTimeoutOrNull(800L) { metaDeferred.await() }
+        val audioUrl = withTimeoutOrNull(400L) { audioDeferred.await() }
+        metaDeferred.cancel()
+        audioDeferred.cancel()
+
+        val cleanFilename = cleanHtmlEntities(filename.removeSuffix(".mp4").removeSuffix(".webm").removeSuffix(".mp3"))
+        val title = if (cleanFilename.isNotBlank() &&
+            cleanFilename != "Media_Download" &&
+            !cleanFilename.startsWith("facebook_", ignoreCase = true) &&
+            !cleanFilename.startsWith("instagram_", ignoreCase = true) &&
+            !cleanFilename.startsWith("tiktok_", ignoreCase = true)
+        ) {
+            cleanFilename
+        } else {
+            realMeta?.title?.ifBlank { null } ?: deriveTitleFromUrl(trimmedUrl)
+        }
+
+        val finalAudioUrl = if (!audioUrl.isNullOrBlank() && audioUrl.startsWith("http")) audioUrl else videoUrl
+        val platformMaxHeight = when {
+            trimmedUrl.contains("facebook.com", true) || trimmedUrl.contains("fb.watch", true) -> 720
+            trimmedUrl.contains("youtube.com", true) || trimmedUrl.contains("youtu.be", true) -> 720
+            trimmedUrl.contains("twitter.com", true) || trimmedUrl.contains("x.com", true) -> 720
+            trimmedUrl.contains("pinterest.com", true) || trimmedUrl.contains("pin.it", true) -> 720
+            else -> 1080
+        }
+        val formats = generateMasterQualityFormats(title, videoUrl, finalAudioUrl, "render_vip", maxHeight = platformMaxHeight)
+
+        VideoInfoResponse(
+            id = "render_" + Math.abs(trimmedUrl.hashCode()).toString(),
+            title = title,
+            thumbnail = realMeta?.thumbnail ?: deriveThumbnailFromUrl(trimmedUrl),
+            duration = realMeta?.durationSeconds ?: 180L,
+            durationString = realMeta?.durationString ?: "03:00",
+            uploader = realMeta?.author ?: derivePlatformName(trimmedUrl),
+            extractor = derivePlatformName(trimmedUrl),
+            webpageUrl = trimmedUrl,
+            description = "Direct high-speed media stream resolved via $winningHost",
+            formats = formats
+        )
+    }
+
+    private fun extractFromMasterCobaltApi(url: String, baseUrl: String): VideoInfoResponse? {
+        return kotlinx.coroutines.runBlocking(Dispatchers.IO) {
+            extractFromMasterCobaltApiFast(url, baseUrl)
+        }
     }
 
     data class RealMediaMetadata(
@@ -1107,79 +1276,51 @@ class YtDlpClient(
         val shortCodeMatch = Regex("""(?:p|reel|reels|tv)\/([a-zA-Z0-9_-]+)""").find(igUrl)
         val shortCode = shortCodeMatch?.groupValues?.get(1) ?: (Uri.parse(igUrl).lastPathSegment?.take(16) ?: "ig_${System.currentTimeMillis() % 10000}")
 
-        // Gateway 0: Cobalt High-Speed Engine Multi-Instance Resolver (Fastest 1080p Muxed with Audio & Clean MP4)
-        val cobaltInstances = listOf(
-            PRIMARY_COBALT_API_URL,
-            RENDER_MIRROR_COBALT_URL,
-            "https://cobalt-latest-a04h.onrender.com",
-            "https://api.cobalt.tools",
-            "https://co.wuk.sh",
-            "https://cobalt-api.kwiatekm.tokyo",
-            "https://api.server.ovh"
-        ).distinct()
+        // Gateway 0: Active Cobalt Hosts Only (dead mirrors removed for instant fallback)
+        val cobaltInstances = ACTIVE_COBALT_HOSTS
 
         for (cobaltHost in cobaltInstances) {
-            val endpoints = listOf(cobaltHost, "$cobaltHost/api/json", "$cobaltHost/")
-            for (endpoint in endpoints) {
-                try {
-                    val payload = JSONObject().apply {
-                        put("url", igUrl)
-                        put("videoQuality", "1080")
-                        put("downloadMode", "auto")
-                        put("alwaysProxy", true)
-                        put("audioFormat", "mp3")
-                    }
-                    val body = payload.toString().toRequestBody("application/json".toMediaType())
-                    val req = Request.Builder()
-                        .url(endpoint)
-                        .post(body)
-                        .addHeader("Accept", "application/json")
-                        .addHeader("Content-Type", "application/json")
-                        .addHeader("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
-                        .build()
+            try {
+                val payload = JSONObject().apply {
+                    put("url", igUrl)
+                    put("videoQuality", "1080")
+                    put("downloadMode", "auto")
+                    put("alwaysProxy", true)
+                    put("audioFormat", "mp3")
+                }
+                val body = payload.toString().toRequestBody("application/json".toMediaType())
+                val req = Request.Builder()
+                    .url(cobaltHost)
+                    .post(body)
+                    .addHeader("Accept", "application/json")
+                    .addHeader("Content-Type", "application/json")
+                    .addHeader("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+                    .build()
 
-                    val resp = okHttpClient.newCall(req).execute()
+                fastApiClient.newCall(req).execute().use { resp ->
                     if (resp.isSuccessful) {
-                        val respBody = resp.body?.string() ?: continue
-                        if (respBody.startsWith("{")) {
-                            val cJson = JSONObject(respBody)
-                            val status = cJson.optString("status", "")
-                            var directStreamUrl: String? = null
-                            val filename = cJson.optString("filename", "Instagram Reel ($shortCode)")
-
-                            if (status == "stream" || status == "redirect" || status == "tunnel" || status == "success") {
-                                directStreamUrl = cJson.optString("url", "")
-                            } else if (status == "picker") {
-                                val picker = cJson.optJSONArray("picker")
-                                if (picker != null && picker.length() > 0) {
-                                    for (p in 0 until picker.length()) {
-                                        val item = picker.getJSONObject(p)
-                                        if (item.optString("type") == "video" || directStreamUrl == null) {
-                                            directStreamUrl = item.optString("url")
-                                        }
-                                    }
-                                }
-                            }
-
-                            if (!directStreamUrl.isNullOrBlank() && directStreamUrl.startsWith("http")) {
-                                val realMeta = fetchRealPlatformMetadata(igUrl)
-                                return VideoInfoResponse(
-                                    id = shortCode,
-                                    title = realMeta.title.ifBlank { cleanHtmlEntities(filename.removeSuffix(".mp4")) },
-                                    thumbnail = realMeta.thumbnail,
-                                    duration = realMeta.durationSeconds,
-                                    durationString = realMeta.durationString,
-                                    uploader = realMeta.author,
-                                    extractor = "Instagram",
-                                    webpageUrl = igUrl,
-                                    description = "Instagram 1080p Full HD high speed direct stream with full audio.",
-                                    formats = generateSocialFormats(filename, directStreamUrl)
-                                )
-                            }
+                        val respBody = resp.body?.string() ?: ""
+                        val extracted = extractCobaltStreamFromJson(respBody)
+                        if (extracted != null) {
+                            val (directStreamUrl, rawName) = extracted
+                            val filename = rawName.ifBlank { "Instagram Reel ($shortCode)" }
+                            val realMeta = fetchRealPlatformMetadata(igUrl)
+                            return VideoInfoResponse(
+                                id = shortCode,
+                                title = realMeta.title.ifBlank { cleanHtmlEntities(filename.removeSuffix(".mp4")) },
+                                thumbnail = realMeta.thumbnail,
+                                duration = realMeta.durationSeconds,
+                                durationString = realMeta.durationString,
+                                uploader = realMeta.author,
+                                extractor = "Instagram",
+                                webpageUrl = igUrl,
+                                description = "Instagram 1080p Full HD high speed direct stream with full audio.",
+                                formats = generateSocialFormats(filename, directStreamUrl)
+                            )
                         }
                     }
-                } catch (_: Exception) {}
-            }
+                }
+            } catch (_: Exception) {}
         }
 
         // Gateway 1: Embed Scraper with Facebook externalhit & Googlebot user agents (Prioritize muxed audio streams)
@@ -1328,157 +1469,130 @@ class YtDlpClient(
      * Combines official oEmbed metadata, high-definition thumbnail endpoints,
      * and multi-gateway Invidious / Piped / VKR / Direct proxy streaming engines.
      */
-    private fun extractYouTubeVideo(ytUrl: String, videoId: String): VideoInfoResponse? {
-        val maxResThumb = "https://i.ytimg.com/vi/$videoId/maxresdefault.jpg"
+    private suspend fun extractYouTubeVideoFast(ytUrl: String, videoId: String): VideoInfoResponse? = coroutineScope {
         val hqThumb = "https://i.ytimg.com/vi/$videoId/hqdefault.jpg"
+        val canonicalUrl = "https://www.youtube.com/watch?v=$videoId"
 
         var ytTitle = "YouTube Video ($videoId)"
         var ytAuthor = "YouTube Creator"
         var ytDuration = 240L
         var ytDurationStr = "04:00"
-
-        // 1. YouTube Official oEmbed for clean title and author
-        try {
-            val oembedUrl = "https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v=$videoId&format=json"
-            val request = Request.Builder()
-                .url(oembedUrl)
-                .addHeader("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
-                .build()
-            val response = okHttpClient.newCall(request).execute()
-            if (response.isSuccessful) {
-                val body = response.body?.string()
-                if (!body.isNullOrEmpty()) {
-                    val json = JSONObject(body)
-                    val rawTitle = json.optString("title", "")
-                    if (rawTitle.isNotBlank()) ytTitle = cleanHtmlEntities(rawTitle)
-                    val rawAuthor = json.optString("author_name", "")
-                    if (rawAuthor.isNotBlank()) ytAuthor = cleanHtmlEntities(rawAuthor)
-                }
-            }
-        } catch (_: Exception) {}
-
         var direct720Url: String? = null
-
-        // 2. High-speed resolution & title confirmation from loader.to mirrors
-        for (host in LOADER_TO_HOSTS) {
-            if (direct720Url != null) break
-            try {
-                val encYtUrl = java.net.URLEncoder.encode("https://www.youtube.com/watch?v=$videoId", "UTF-8")
-                val startUrl = "$host/ajax/download.php?button=1&start=1&end=1&format=720&url=$encYtUrl"
-                val req = Request.Builder()
-                    .url(startUrl)
-                    .addHeader("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
-                    .addHeader("Accept", "application/json")
-                    .addHeader("Referer", "$host/")
-                    .build()
-                val resp = okHttpClient.newCall(req).execute()
-                if (resp.isSuccessful) {
-                    val body = resp.body?.string() ?: ""
-                    if (body.startsWith("{")) {
-                        val json = JSONObject(body)
-                        val jTitle = json.optString("title", "")
-                        if (jTitle.isNotBlank() && ytTitle.startsWith("YouTube Video")) {
-                            ytTitle = cleanHtmlEntities(jTitle)
-                        }
-                        val dUrl = json.optString("download_url", "")
-                        if (dUrl.isNotBlank() && dUrl.startsWith("http")) {
-                            direct720Url = dUrl
-                        } else {
-                            val progressUrl = json.optString("progress_url", "")
-                            if (progressUrl.isNotBlank() && progressUrl.startsWith("http")) {
-                                for (p in 0 until 3) {
-                                    try { Thread.sleep(1000) } catch (_: Exception) {}
-                                    try {
-                                        val pReq = Request.Builder()
-                                            .url(progressUrl)
-                                            .addHeader("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
-                                            .addHeader("Accept", "application/json")
-                                            .addHeader("Referer", "$host/")
-                                            .build()
-                                        val pResp = okHttpClient.newCall(pReq).execute()
-                                        if (pResp.isSuccessful) {
-                                            val pBody = pResp.body?.string() ?: ""
-                                            if (pBody.startsWith("{")) {
-                                                val pJson = JSONObject(pBody)
-                                                val pDl = pJson.optString("download_url", "")
-                                                if (pDl.isNotBlank() && pDl.startsWith("http")) {
-                                                    direct720Url = pDl
-                                                    break
-                                                }
-                                            }
-                                        }
-                                    } catch (_: Exception) {}
-                                }
-                            }
-                        }
-                    }
-                }
-            } catch (_: Exception) {}
-        }
-
-        // 3. Fallback metadata & real stream size resolution from Piped
         val pipedVideoSizeByHeight = mutableMapOf<Int, Pair<String?, Long?>>()
         var pipedAudioStream: Pair<String?, Long?>? = null
-        try {
-            val pipedReq = Request.Builder()
-                .url("https://api.piped.private.coffee/streams/$videoId")
-                .addHeader("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
-                .addHeader("Accept", "application/json")
-                .build()
-            val pipedResp = okHttpClient.newCall(pipedReq).execute()
-            if (pipedResp.isSuccessful) {
-                val pBody = pipedResp.body?.string() ?: ""
-                if (pBody.startsWith("{")) {
-                    val pJson = JSONObject(pBody)
-                    val pTitle = pJson.optString("title", "")
-                    if (pTitle.isNotBlank() && ytTitle.startsWith("YouTube Video")) ytTitle = cleanHtmlEntities(pTitle)
-                    val pUploader = pJson.optString("uploader", "")
-                    if (pUploader.isNotBlank() && ytAuthor == "YouTube Creator") ytAuthor = cleanHtmlEntities(pUploader)
-                    val pDuration = pJson.optLong("duration", 0L)
-                    if (pDuration > 0) {
-                        ytDuration = pDuration
-                        val mins = pDuration / 60
-                        val secs = pDuration % 60
-                        ytDurationStr = String.format(java.util.Locale.US, "%02d:%02d", mins, secs)
-                    }
 
-                    // Parse genuine stream URLs and real contentLength from Piped videoStreams / audioStreams
-                    val vStreams = pJson.optJSONArray("videoStreams")
-                    if (vStreams != null) {
-                        for (i in 0 until vStreams.length()) {
-                            val vs = vStreams.optJSONObject(i) ?: continue
-                            val videoOnly = vs.optBoolean("videoOnly", true)
-                            val sUrl = vs.optString("url", "").takeIf { it.startsWith("http") }
-                            val h = vs.optInt("height", 0)
-                            val cLen = vs.optLong("contentLength", 0L).takeIf { it > 1024L }
-                            if (h > 0 && (!videoOnly || !pipedVideoSizeByHeight.containsKey(h))) {
-                                if (!videoOnly || cLen != null) {
-                                    val existing = pipedVideoSizeByHeight[h]
-                                    if (existing == null || (!videoOnly && existing.first == null)) {
-                                        pipedVideoSizeByHeight[h] = Pair(if (!videoOnly) sUrl else existing?.first, cLen ?: existing?.second)
-                                    }
-                                }
-                            }
-                        }
+        // Run oEmbed (~95ms), Cobalt 720p (~675ms), and Piped (~1.9s) ALL IN PARALLEL (no dead loader.to polling!)
+        val oembedDeferred = async(Dispatchers.IO) {
+            withTimeoutOrNull(2500L) {
+                try {
+                    val request = Request.Builder()
+                        .url("https://www.youtube.com/oembed?url=$canonicalUrl&format=json")
+                        .addHeader("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+                        .build()
+                    fastApiClient.newCall(request).execute().use { response ->
+                        if (response.isSuccessful) {
+                            val body = response.body?.string()
+                            if (!body.isNullOrEmpty() && body.startsWith("{")) {
+                                val json = JSONObject(body)
+                                Pair(
+                                    cleanHtmlEntities(json.optString("title", "")),
+                                    cleanHtmlEntities(json.optString("author_name", ""))
+                                )
+                            } else null
+                        } else null
                     }
+                } catch (_: Exception) { null }
+            }
+        }
 
-                    val aStreams = pJson.optJSONArray("audioStreams")
-                    if (aStreams != null) {
-                        var bestBitrate = -1
-                        for (i in 0 until aStreams.length()) {
-                            val `as` = aStreams.optJSONObject(i) ?: continue
-                            val sUrl = `as`.optString("url", "").takeIf { it.startsWith("http") }
-                            val bitrate = `as`.optInt("bitrate", 0)
-                            val cLen = `as`.optLong("contentLength", 0L).takeIf { it > 1024L }
-                            if (bitrate > bestBitrate && (sUrl != null || cLen != null)) {
-                                bestBitrate = bitrate
-                                pipedAudioStream = Pair(sUrl, cLen)
+        val cobaltDeferred = async(Dispatchers.IO) {
+            raceCobaltStream(
+                targetUrl = canonicalUrl,
+                preferredHosts = listOf(PRIMARY_COBALT_API_URL),
+                videoQuality = "720",
+                downloadMode = "auto",
+                timeoutMs = 3500L
+            )?.first
+        }
+
+        val pipedDeferred = async(Dispatchers.IO) {
+            withTimeoutOrNull(3200L) {
+                try {
+                    val pipedReq = Request.Builder()
+                        .url("https://api.piped.private.coffee/streams/$videoId")
+                        .addHeader("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
+                        .addHeader("Accept", "application/json")
+                        .build()
+                    fastApiClient.newCall(pipedReq).execute().use { pipedResp ->
+                        if (pipedResp.isSuccessful) {
+                            val pBody = pipedResp.body?.string() ?: ""
+                            if (pBody.startsWith("{")) JSONObject(pBody) else null
+                        } else null
+                    }
+                } catch (_: Exception) { null }
+            }
+        }
+
+        // Await fast oEmbed + Cobalt first; give Piped a short grace window for duration/sizes
+        val oembedRes = oembedDeferred.await()
+        if (oembedRes != null) {
+            if (oembedRes.first.isNotBlank()) ytTitle = oembedRes.first
+            if (oembedRes.second.isNotBlank()) ytAuthor = oembedRes.second
+        }
+
+        direct720Url = cobaltDeferred.await()
+
+        val pipedWaitMs = if (direct720Url != null) 1400L else 3000L
+        val pJson = withTimeoutOrNull(pipedWaitMs) { pipedDeferred.await() }
+        pipedDeferred.cancel()
+
+        if (pJson != null) {
+            val pTitle = pJson.optString("title", "")
+            if (pTitle.isNotBlank() && ytTitle.startsWith("YouTube Video")) ytTitle = cleanHtmlEntities(pTitle)
+            val pUploader = pJson.optString("uploader", "")
+            if (pUploader.isNotBlank() && ytAuthor == "YouTube Creator") ytAuthor = cleanHtmlEntities(pUploader)
+            val pDuration = pJson.optLong("duration", 0L)
+            if (pDuration > 0) {
+                ytDuration = pDuration
+                val mins = pDuration / 60
+                val secs = pDuration % 60
+                ytDurationStr = String.format(java.util.Locale.US, "%02d:%02d", mins, secs)
+            }
+
+            val vStreams = pJson.optJSONArray("videoStreams")
+            if (vStreams != null) {
+                for (i in 0 until vStreams.length()) {
+                    val vs = vStreams.optJSONObject(i) ?: continue
+                    val videoOnly = vs.optBoolean("videoOnly", true)
+                    val sUrl = vs.optString("url", "").takeIf { it.startsWith("http") }
+                    val h = vs.optInt("height", 0)
+                    val cLen = vs.optLong("contentLength", 0L).takeIf { it > 1024L }
+                    if (h > 0 && (!videoOnly || !pipedVideoSizeByHeight.containsKey(h))) {
+                        if (!videoOnly || cLen != null) {
+                            val existing = pipedVideoSizeByHeight[h]
+                            if (existing == null || (!videoOnly && existing.first == null)) {
+                                pipedVideoSizeByHeight[h] = Pair(if (!videoOnly) sUrl else existing?.first, cLen ?: existing?.second)
                             }
                         }
                     }
                 }
             }
-        } catch (_: Exception) {}
+
+            val aStreams = pJson.optJSONArray("audioStreams")
+            if (aStreams != null) {
+                var bestBitrate = -1
+                for (i in 0 until aStreams.length()) {
+                    val `as` = aStreams.optJSONObject(i) ?: continue
+                    val sUrl = `as`.optString("url", "").takeIf { it.startsWith("http") }
+                    val bitrate = `as`.optInt("bitrate", 0)
+                    val cLen = `as`.optLong("contentLength", 0L).takeIf { it > 1024L }
+                    if (bitrate > bestBitrate && (sUrl != null || cLen != null)) {
+                        bestBitrate = bitrate
+                        pipedAudioStream = Pair(sUrl, cLen)
+                    }
+                }
+            }
+        }
 
         val formats = generateYouTubeFormats(
             title = ytTitle,
@@ -1489,7 +1603,7 @@ class YtDlpClient(
             pipedAudio = pipedAudioStream
         )
 
-        return VideoInfoResponse(
+        VideoInfoResponse(
             id = videoId,
             title = ytTitle,
             thumbnail = hqThumb,
@@ -1498,9 +1612,15 @@ class YtDlpClient(
             uploader = ytAuthor,
             extractor = "YouTube",
             webpageUrl = ytUrl,
-            description = "YouTube media extracted with high-speed direct stream resolvers.",
+            description = "YouTube media extracted with high-speed parallel stream resolvers.",
             formats = formats
         )
+    }
+
+    private fun extractYouTubeVideo(ytUrl: String, videoId: String): VideoInfoResponse? {
+        return kotlinx.coroutines.runBlocking(Dispatchers.IO) {
+            extractYouTubeVideoFast(ytUrl, videoId)
+        }
     }
 
     /**
@@ -1631,99 +1751,91 @@ class YtDlpClient(
         val videoId = extractYouTubeId(rawInput) ?: (if (!sourceUrl.isNullOrBlank()) extractYouTubeId(sourceUrl) else null)
         if (videoId == null) return@withContext null
 
-        val requestedFmt = when {
+        val canonicalUrl = "https://www.youtube.com/watch?v=$videoId"
+        val isAudio = rawInput.contains(":mp3") || rawInput.contains("audio") ||
+            formatPreference.contains("audio", true) || formatPreference.contains("mp3", true)
+        val requestedQuality = when {
             rawInput.contains(":1080") || formatPreference.contains("1080") -> "1080"
             rawInput.contains(":480") || formatPreference.contains("480") -> "480"
             rawInput.contains(":360") || formatPreference.contains("360") -> "360"
-            rawInput.contains(":mp3") || rawInput.contains("audio") || formatPreference.contains("audio", true) || formatPreference.contains("mp3", true) -> "mp3"
             else -> "720"
         }
 
-        // Try requested format first, then auto-fallback to 720 if requested high-res takes too long or fails
-        val formatsToTry = if (requestedFmt != "720" && requestedFmt != "mp3") {
-            listOf(requestedFmt, "720")
-        } else {
-            listOf(requestedFmt)
-        }
-
-        // 1. Primary Resolver: Loader.to API with progressive polling
-        for (fmt in formatsToTry) {
-            val maxAttempts = if (fmt == "1080") 20 else 15
-            for (host in LOADER_TO_HOSTS) {
-                try {
-                    val encYtUrl = java.net.URLEncoder.encode("https://www.youtube.com/watch?v=$videoId", "UTF-8")
-                    val startUrl = "$host/ajax/download.php?button=1&start=1&end=1&format=$fmt&url=$encYtUrl"
-                    val req = Request.Builder()
-                        .url(startUrl)
-                        .addHeader("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
+        // Race active Cobalt (~675–1095ms) directly against Piped (~1.9s) — zero dead loader.to polling!
+        val winner = raceFirstNonNull(
+            timeoutMs = 6000L,
+            tasks = listOf(
+                {
+                    raceCobaltStream(
+                        targetUrl = canonicalUrl,
+                        preferredHosts = listOf(PRIMARY_COBALT_API_URL),
+                        videoQuality = requestedQuality,
+                        downloadMode = if (isAudio) "audio" else "auto",
+                        timeoutMs = 5000L
+                    )?.first
+                },
+                {
+                    val pipedReq = Request.Builder()
+                        .url("https://api.piped.private.coffee/streams/$videoId")
+                        .addHeader("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
                         .addHeader("Accept", "application/json")
-                        .addHeader("Referer", "$host/")
                         .build()
-                    val resp = okHttpClient.newCall(req).execute()
-                    if (resp.isSuccessful) {
-                        val body = resp.body?.string() ?: ""
-                        if (body.startsWith("{")) {
-                            val json = JSONObject(body)
-                            val directDl = json.optString("download_url", "")
-                            if (directDl.isNotBlank() && directDl.startsWith("http")) {
-                                return@withContext directDl
-                            }
-                            val progressUrl = json.optString("progress_url", "")
-                            if (progressUrl.isNotBlank() && progressUrl.startsWith("http")) {
-                                for (p in 0 until maxAttempts) {
-                                    kotlinx.coroutines.delay(1400)
-                                    try {
-                                        val pReq = Request.Builder()
-                                            .url(progressUrl)
-                                            .addHeader("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
-                                            .addHeader("Accept", "application/json")
-                                            .addHeader("Referer", "$host/")
-                                            .build()
-                                        val pResp = okHttpClient.newCall(pReq).execute()
-                                        if (pResp.isSuccessful) {
-                                            val pBody = pResp.body?.string() ?: ""
-                                            if (pBody.startsWith("{")) {
-                                                val pJson = JSONObject(pBody)
-                                                val pDl = pJson.optString("download_url", "")
-                                                if (pDl.isNotBlank() && pDl.startsWith("http")) {
-                                                    return@withContext pDl
-                                                }
+                    fastApiClient.newCall(pipedReq).execute().use { pipedResp ->
+                        if (pipedResp.isSuccessful) {
+                            val pBody = pipedResp.body?.string() ?: ""
+                            if (pBody.startsWith("{")) {
+                                val pJson = JSONObject(pBody)
+                                if (!isAudio) {
+                                    val vStreams = pJson.optJSONArray("videoStreams")
+                                    var fallbackUrl: String? = null
+                                    if (vStreams != null) {
+                                        for (i in 0 until vStreams.length()) {
+                                            val vs = vStreams.optJSONObject(i) ?: continue
+                                            val vUrl = vs.optString("url", "")
+                                            val videoOnly = vs.optBoolean("videoOnly", true)
+                                            if (vUrl.startsWith("http")) {
+                                                if (!videoOnly) return@use vUrl
+                                                if (fallbackUrl == null) fallbackUrl = vUrl
                                             }
                                         }
-                                    } catch (_: Exception) {}
+                                    }
+                                    fallbackUrl
+                                } else {
+                                    val aStreams = pJson.optJSONArray("audioStreams")
+                                    var bestUrl: String? = null
+                                    var bestBitrate = -1
+                                    if (aStreams != null) {
+                                        for (i in 0 until aStreams.length()) {
+                                            val `as` = aStreams.optJSONObject(i) ?: continue
+                                            val aUrl = `as`.optString("url", "")
+                                            val bitrate = `as`.optInt("bitrate", 0)
+                                            if (aUrl.startsWith("http") && bitrate > bestBitrate) {
+                                                bestBitrate = bitrate
+                                                bestUrl = aUrl
+                                            }
+                                        }
+                                    }
+                                    bestUrl
                                 }
-                            }
-                        }
-                    }
-                } catch (_: Exception) {}
-            }
-        }
-
-        // 2. Fallback: Piped private coffee
-        try {
-            val pipedReq = Request.Builder()
-                .url("https://api.piped.private.coffee/streams/$videoId")
-                .addHeader("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
-                .addHeader("Accept", "application/json")
-                .build()
-            val pipedResp = okHttpClient.newCall(pipedReq).execute()
-            if (pipedResp.isSuccessful) {
-                val pBody = pipedResp.body?.string() ?: ""
-                if (pBody.startsWith("{")) {
-                    val pJson = JSONObject(pBody)
-                    val vStreams = pJson.optJSONArray("videoStreams")
-                    if (vStreams != null && vStreams.length() > 0) {
-                        for (i in 0 until vStreams.length()) {
-                            val vs = vStreams.getJSONObject(i)
-                            val vUrl = vs.optString("url", "")
-                            if (vUrl.isNotBlank() && vUrl.startsWith("http")) {
-                                return@withContext vUrl
-                            }
-                        }
+                            } else null
+                        } else null
                     }
                 }
-            }
-        } catch (_: Exception) {}
+            )
+        )
+
+        if (!winner.isNullOrBlank()) return@withContext winner
+
+        // Fast fallback to 720p Cobalt if higher quality failed
+        if (!isAudio && requestedQuality != "720") {
+            return@withContext raceCobaltStream(
+                targetUrl = canonicalUrl,
+                preferredHosts = ACTIVE_COBALT_HOSTS,
+                videoQuality = "720",
+                downloadMode = "auto",
+                timeoutMs = 4500L
+            )?.first
+        }
 
         null
     }
@@ -2012,85 +2124,57 @@ class YtDlpClient(
     private fun extractFacebookVideo(fbUrl: String): VideoInfoResponse? {
         val videoId = Uri.parse(fbUrl).lastPathSegment?.take(16) ?: "fb_${System.currentTimeMillis() % 10000}"
 
-        // Gateway 0: Cobalt High-Speed VIP Engine (Combines Video + Audio Muxing with alwaysProxy)
-        val cobaltInstances = listOf(
-            PRIMARY_COBALT_API_URL,
-            RENDER_MIRROR_COBALT_URL,
-            "https://cobalt-latest-a04h.onrender.com",
-            "https://api.cobalt.tools",
-            "https://co.wuk.sh",
-            "https://cobalt-api.kwiatekm.tokyo",
-            "https://api.server.ovh"
-        ).distinct()
+        // Gateway 0: Active Cobalt Hosts Only (dead mirrors removed)
+        val cobaltInstances = ACTIVE_COBALT_HOSTS
 
         for (cobaltHost in cobaltInstances) {
-            val endpoints = listOf(cobaltHost, "$cobaltHost/api/json", "$cobaltHost/")
-            for (endpoint in endpoints) {
-                try {
-                    val payload = JSONObject().apply {
-                        put("url", fbUrl)
-                        put("videoQuality", "720")
-                        put("downloadMode", "auto")
-                        put("alwaysProxy", true)
-                        put("audioFormat", "mp3")
-                    }
-                    val body = payload.toString().toRequestBody("application/json".toMediaType())
-                    val req = Request.Builder()
-                        .url(endpoint)
-                        .post(body)
-                        .addHeader("Accept", "application/json")
-                        .addHeader("Content-Type", "application/json")
-                        .addHeader("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
-                        .build()
+            try {
+                val payload = JSONObject().apply {
+                    put("url", fbUrl)
+                    put("videoQuality", "720")
+                    put("downloadMode", "auto")
+                    put("alwaysProxy", true)
+                    put("audioFormat", "mp3")
+                }
+                val body = payload.toString().toRequestBody("application/json".toMediaType())
+                val req = Request.Builder()
+                    .url(cobaltHost)
+                    .post(body)
+                    .addHeader("Accept", "application/json")
+                    .addHeader("Content-Type", "application/json")
+                    .addHeader("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+                    .build()
 
-                    val resp = okHttpClient.newCall(req).execute()
+                fastApiClient.newCall(req).execute().use { resp ->
                     if (resp.isSuccessful) {
-                        val respBody = resp.body?.string() ?: continue
-                        if (respBody.startsWith("{")) {
-                            val cJson = JSONObject(respBody)
-                            val status = cJson.optString("status", "")
-                            var directStreamUrl: String? = null
-                            val filename = cJson.optString("filename", "Facebook Video ($videoId)")
-
-                            if (status == "stream" || status == "redirect" || status == "tunnel" || status == "success") {
-                                directStreamUrl = cJson.optString("url", "")
-                            } else if (status == "picker") {
-                                val picker = cJson.optJSONArray("picker")
-                                if (picker != null && picker.length() > 0) {
-                                    for (p in 0 until picker.length()) {
-                                        val item = picker.getJSONObject(p)
-                                        if (item.optString("type") == "video" || directStreamUrl == null) {
-                                            directStreamUrl = item.optString("url")
-                                        }
-                                    }
-                                }
+                        val respBody = resp.body?.string() ?: ""
+                        val extracted = extractCobaltStreamFromJson(respBody)
+                        if (extracted != null) {
+                            val (directStreamUrl, rawName) = extracted
+                            val filename = rawName.ifBlank { "Facebook Video ($videoId)" }
+                            val realMeta = fetchRealPlatformMetadata(fbUrl)
+                            val cleanTitle = if (realMeta.title.isNotBlank() && !realMeta.title.contains("Facebook", true)) {
+                                realMeta.title
+                            } else {
+                                cleanHtmlEntities(filename.removeSuffix(".mp4"))
                             }
 
-                            if (!directStreamUrl.isNullOrBlank() && directStreamUrl.startsWith("http")) {
-                                val realMeta = fetchRealPlatformMetadata(fbUrl)
-                                val cleanTitle = if (realMeta.title.isNotBlank() && !realMeta.title.contains("Facebook", true)) {
-                                    realMeta.title
-                                } else {
-                                    cleanHtmlEntities(filename.removeSuffix(".mp4"))
-                                }
-
-                                return VideoInfoResponse(
-                                    id = videoId,
-                                    title = cleanTitle,
-                                    thumbnail = realMeta.thumbnail,
-                                    duration = realMeta.durationSeconds,
-                                    durationString = realMeta.durationString,
-                                    uploader = realMeta.author,
-                                    extractor = "Facebook",
-                                    webpageUrl = fbUrl,
-                                    description = "Facebook 720p HD authentic stream with synchronized audio.",
-                                    formats = generateMasterQualityFormats(cleanTitle, directStreamUrl, directStreamUrl, "fb_render", maxHeight = 720)
-                                )
-                            }
+                            return VideoInfoResponse(
+                                id = videoId,
+                                title = cleanTitle,
+                                thumbnail = realMeta.thumbnail,
+                                duration = realMeta.durationSeconds,
+                                durationString = realMeta.durationString,
+                                uploader = realMeta.author,
+                                extractor = "Facebook",
+                                webpageUrl = fbUrl,
+                                description = "Facebook 720p HD authentic stream with synchronized audio.",
+                                formats = generateMasterQualityFormats(cleanTitle, directStreamUrl, directStreamUrl, "fb_render", maxHeight = 720)
+                            )
                         }
                     }
-                } catch (_: Exception) {}
-            }
+                }
+            } catch (_: Exception) {}
         }
 
         // Gateway 1: Specialized Facebook Video Multi-APIs
@@ -2318,176 +2402,240 @@ class YtDlpClient(
     /**
      * Dedicated TikTok Real Video Extractor (Watermark-Free HD + Cover + Audio)
      */
-    private fun extractTikTokVideo(tiktokUrl: String): VideoInfoResponse? {
-        try {
-            var targetUrl = tiktokUrl.trim()
-            if ("vm.tiktok.com" in targetUrl || "vt.tiktok.com" in targetUrl || "/t/" in targetUrl) {
+    private suspend fun extractTikTokVideoFast(tiktokUrl: String): VideoInfoResponse? = coroutineScope {
+        var targetUrl = tiktokUrl.trim()
+        if ("vm.tiktok.com" in targetUrl || "vt.tiktok.com" in targetUrl || "/t/" in targetUrl) {
+            try {
+                val headReq = Request.Builder().url(targetUrl).head()
+                    .addHeader("User-Agent", "Mozilla/5.0").build()
+                val resolved = withTimeoutOrNull(2500L) {
+                    fastApiClient.newCall(headReq).execute().use { it.request.url.toString() }
+                }
+                if (!resolved.isNullOrBlank() && "tiktok.com" in resolved) {
+                    targetUrl = resolved
+                }
+            } catch (_: Exception) {}
+        }
+
+        // Race TikWM (rich metadata + HD/SD/MP3/real sizes), Cobalt (~1.3s), and oEmbed (~118ms) IN PARALLEL
+        val oembedDeferred = async(Dispatchers.IO) {
+            withTimeoutOrNull(2000L) {
                 try {
-                    val headReq = Request.Builder().url(targetUrl).addHeader("User-Agent", "Mozilla/5.0").build()
-                    val headResp = okHttpClient.newCall(headReq).execute()
-                    val finalUrl = headResp.request.url.toString()
-                    if (finalUrl.isNotBlank() && "tiktok.com" in finalUrl) {
-                        targetUrl = finalUrl
+                    val req = Request.Builder()
+                        .url("https://www.tiktok.com/oembed?url=" + Uri.encode(targetUrl))
+                        .addHeader("User-Agent", "Mozilla/5.0")
+                        .build()
+                    fastApiClient.newCall(req).execute().use { resp ->
+                        if (resp.isSuccessful) {
+                            val body = resp.body?.string() ?: ""
+                            if (body.startsWith("{")) JSONObject(body) else null
+                        } else null
                     }
-                } catch (_: Exception) {}
+                } catch (_: Exception) { null }
+            }
+        }
+
+        val tikwmDeferred = async(Dispatchers.IO) {
+            withTimeoutOrNull(3800L) {
+                try {
+                    val apiUrl = "https://www.tikwm.com/api/?url=" + Uri.encode(targetUrl)
+                    val request = Request.Builder()
+                        .url(apiUrl)
+                        .addHeader("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+                        .build()
+                    fastApiClient.newCall(request).execute().use { response ->
+                        if (response.isSuccessful) {
+                            val body = response.body?.string() ?: ""
+                            if (body.startsWith("{")) {
+                                val json = JSONObject(body)
+                                if (json.optInt("code", -1) == 0 && json.has("data")) {
+                                    val data = json.getJSONObject("data")
+                                    val videoId = data.optString("id", "tiktok_${System.currentTimeMillis() % 10000}")
+                                    val title = data.optString("title", "TikTok Trending Video").ifBlank { "TikTok Video ($videoId)" }
+                                    val cover = data.optString("cover", data.optString("origin_cover", ""))
+                                    val duration = data.optLong("duration", 30L)
+                                    val authorObj = data.optJSONObject("author")
+                                    val author = authorObj?.optString("nickname", "TikTok Creator") ?: "TikTok Creator"
+
+                                    val playUrl = data.optString("play", "")
+                                    val hdPlayUrl = data.optString("hdplay", playUrl)
+                                    val musicUrl = data.optString("music", "")
+                                    val hdSize = data.optLong("hd_size", 0L).takeIf { it > 0L }
+                                    val sdSize = data.optLong("size", 0L).takeIf { it > 0L }
+
+                                    val formats = mutableListOf<FormatInfo>()
+                                    if (hdPlayUrl.isNotBlank()) {
+                                        formats.add(
+                                            FormatInfo(
+                                                formatId = "tt_hd",
+                                                formatNote = "HD 1080p • No Watermark Master Stream",
+                                                resolution = "1080x1920",
+                                                width = 1080,
+                                                height = 1920,
+                                                fps = 30,
+                                                ext = "mp4",
+                                                vcodec = "h264",
+                                                acodec = "aac",
+                                                filesize = hdSize,
+                                                tbr = 3000.0,
+                                                url = if (hdPlayUrl.startsWith("http")) hdPlayUrl else "https://www.tikwm.com$hdPlayUrl"
+                                            )
+                                        )
+                                    }
+                                    if (playUrl.isNotBlank()) {
+                                        formats.add(
+                                            FormatInfo(
+                                                formatId = "tt_sd",
+                                                formatNote = "Standard 720p • Watermark-Free Direct Stream",
+                                                resolution = "720x1280",
+                                                width = 720,
+                                                height = 1280,
+                                                fps = 30,
+                                                ext = "mp4",
+                                                vcodec = "h264",
+                                                acodec = "aac",
+                                                filesize = sdSize,
+                                                tbr = 1500.0,
+                                                url = if (playUrl.startsWith("http")) playUrl else "https://www.tikwm.com$playUrl"
+                                            )
+                                        )
+                                    }
+                                    if (musicUrl.isNotBlank()) {
+                                        formats.add(
+                                            FormatInfo(
+                                                formatId = "tt_audio",
+                                                formatNote = "Audio • Original Sound MP3 (320 kbps)",
+                                                resolution = "Audio Only",
+                                                ext = "mp3",
+                                                vcodec = "none",
+                                                acodec = "mp3",
+                                                abr = 320.0,
+                                                url = if (musicUrl.startsWith("http")) musicUrl else "https://www.tikwm.com$musicUrl"
+                                            )
+                                        )
+                                    }
+
+                                    val durStr = String.format(java.util.Locale.US, "%02d:%02d", duration / 60, duration % 60)
+                                    VideoInfoResponse(
+                                        id = videoId,
+                                        title = title,
+                                        thumbnail = if (cover.startsWith("http")) cover else if (cover.isNotBlank()) "https://www.tikwm.com$cover" else null,
+                                        duration = duration,
+                                        durationString = durStr,
+                                        uploader = author,
+                                        extractor = "TikTok",
+                                        webpageUrl = targetUrl,
+                                        description = "TikTok watermark-free video and original audio stream.",
+                                        formats = if (formats.isNotEmpty()) formats else generateSocialFormats(title, playUrl)
+                                    )
+                                } else null
+                            } else null
+                        } else null
+                    }
+                } catch (_: Exception) { null }
+            }
+        }
+
+        val cobaltVideoDeferred = async(Dispatchers.IO) {
+            raceCobaltStream(
+                targetUrl = targetUrl,
+                preferredHosts = listOf(PRIMARY_COBALT_API_URL),
+                videoQuality = "720",
+                downloadMode = "auto",
+                timeoutMs = 3800L
+            )
+        }
+
+        val cobaltAudioDeferred = async(Dispatchers.IO) {
+            raceCobaltStream(
+                targetUrl = targetUrl,
+                preferredHosts = listOf(PRIMARY_COBALT_API_URL),
+                downloadMode = "audio",
+                timeoutMs = 3500L
+            )?.first
+        }
+
+        // Wait for Cobalt first (~1.3s), then give TikWM a brief 650ms grace window if we want HD/SD/sizes
+        val cobaltRes = cobaltVideoDeferred.await()
+        val tikwmRes = if (cobaltRes != null) {
+            withTimeoutOrNull(650L) { tikwmDeferred.await() }
+        } else {
+            tikwmDeferred.await()
+        }
+
+        if (tikwmRes != null) {
+            oembedDeferred.cancel()
+            cobaltAudioDeferred.cancel()
+            return@coroutineScope tikwmRes
+        }
+
+        if (cobaltRes != null) {
+            val oJson = withTimeoutOrNull(300L) { oembedDeferred.await() }
+            val audioUrl = withTimeoutOrNull(400L) { cobaltAudioDeferred.await() }
+            oembedDeferred.cancel()
+            tikwmDeferred.cancel()
+
+            val videoId = "tiktok_${System.currentTimeMillis() % 10000}"
+            val rawName = cleanHtmlEntities(cobaltRes.second.removeSuffix(".mp4"))
+            val title = oJson?.optString("title", "")?.ifBlank { null }?.let { cleanHtmlEntities(it) }
+                ?: rawName.ifBlank { "TikTok Video" }
+            val author = oJson?.optString("author_name", "")?.ifBlank { null }?.let { cleanHtmlEntities(it) }
+                ?: "TikTok Creator"
+            val thumb = oJson?.optString("thumbnail_url", "")?.ifBlank { null }
+
+            val formats = mutableListOf(
+                FormatInfo(
+                    formatId = "cobalt_hd",
+                    formatNote = "HD 720p • Watermark-Free Direct Stream",
+                    resolution = "720x1280",
+                    width = 720,
+                    height = 1280,
+                    fps = 30,
+                    ext = "mp4",
+                    vcodec = "h264",
+                    acodec = "aac",
+                    tbr = 2000.0,
+                    url = cobaltRes.first
+                )
+            )
+            if (!audioUrl.isNullOrBlank() && audioUrl.startsWith("http")) {
+                formats.add(
+                    FormatInfo(
+                        formatId = "tt_audio",
+                        formatNote = "Audio • Original Sound MP3 (320 kbps)",
+                        resolution = "Audio Only",
+                        ext = "mp3",
+                        vcodec = "none",
+                        acodec = "mp3",
+                        abr = 320.0,
+                        url = audioUrl
+                    )
+                )
             }
 
-            val encoded = Uri.encode(targetUrl)
-            val apiUrl = "https://www.tikwm.com/api/?url=$encoded"
-            val request = Request.Builder()
-                .url(apiUrl)
-                .addHeader("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
-                .build()
+            return@coroutineScope VideoInfoResponse(
+                id = videoId,
+                title = title,
+                thumbnail = thumb,
+                duration = 30L,
+                durationString = "00:30",
+                uploader = author,
+                extractor = "TikTok",
+                webpageUrl = targetUrl,
+                description = "TikTok watermark-free direct stream.",
+                formats = formats
+            )
+        }
 
-            val response = okHttpClient.newCall(request).execute()
-            if (response.isSuccessful) {
-                val body = response.body?.string()
-                if (!body.isNullOrEmpty()) {
-                    val json = JSONObject(body)
-                    if (json.optInt("code", -1) == 0 && json.has("data")) {
-                        val data = json.getJSONObject("data")
-                        val videoId = data.optString("id", "tiktok_${System.currentTimeMillis() % 10000}")
-                        val title = data.optString("title", "TikTok Trending Video").ifBlank { "TikTok Video ($videoId)" }
-                        val cover = data.optString("cover", data.optString("origin_cover", ""))
-                        val duration = data.optLong("duration", 30L)
-                        val authorObj = data.optJSONObject("author")
-                        val author = authorObj?.optString("nickname", "TikTok Creator") ?: "TikTok Creator"
+        oembedDeferred.cancel()
+        cobaltAudioDeferred.cancel()
+        null
+    }
 
-                        val playUrl = data.optString("play", "")
-                        val hdPlayUrl = data.optString("hdplay", playUrl)
-                        val musicUrl = data.optString("music", "")
-
-                        val hdSize = data.optLong("hd_size", 0L).takeIf { it > 0L }
-                        val sdSize = data.optLong("size", 0L).takeIf { it > 0L }
-
-                        val formats = mutableListOf<FormatInfo>()
-                        if (hdPlayUrl.isNotBlank()) {
-                            formats.add(
-                                FormatInfo(
-                                    formatId = "tt_hd",
-                                    formatNote = "HD 1080p • No Watermark Master Stream",
-                                    resolution = "1080x1920",
-                                    width = 1080,
-                                    height = 1920,
-                                    fps = 30,
-                                    ext = "mp4",
-                                    vcodec = "h264",
-                                    acodec = "aac",
-                                    filesize = hdSize,
-                                    tbr = 3000.0,
-                                    url = if (hdPlayUrl.startsWith("http")) hdPlayUrl else "https://www.tikwm.com$hdPlayUrl"
-                                )
-                            )
-                        }
-
-                        if (playUrl.isNotBlank()) {
-                            formats.add(
-                                FormatInfo(
-                                    formatId = "tt_sd",
-                                    formatNote = "Standard 720p • Watermark-Free Direct Stream",
-                                    resolution = "720x1280",
-                                    width = 720,
-                                    height = 1280,
-                                    fps = 30,
-                                    ext = "mp4",
-                                    vcodec = "h264",
-                                    acodec = "aac",
-                                    filesize = sdSize,
-                                    tbr = 1500.0,
-                                    url = if (playUrl.startsWith("http")) playUrl else "https://www.tikwm.com$playUrl"
-                                )
-                            )
-                        }
-
-                        if (musicUrl.isNotBlank()) {
-                            formats.add(
-                                FormatInfo(
-                                    formatId = "tt_audio",
-                                    formatNote = "Audio • Original Sound MP3 (320 kbps)",
-                                    resolution = "Audio Only",
-                                    ext = "mp3",
-                                    vcodec = "none",
-                                    acodec = "mp3",
-                                    abr = 320.0,
-                                    url = if (musicUrl.startsWith("http")) musicUrl else "https://www.tikwm.com$musicUrl"
-                                )
-                            )
-                        }
-
-                        val durMin = duration / 60
-                        val durSec = duration % 60
-                        val durStr = String.format("%02d:%02d", durMin, durSec)
-
-                        return VideoInfoResponse(
-                            id = videoId,
-                            title = title,
-                            thumbnail = if (cover.startsWith("http")) cover else if (cover.isNotBlank()) "https://www.tikwm.com$cover" else null,
-                            duration = duration,
-                            durationString = durStr,
-                            uploader = author,
-                            extractor = "TikTok",
-                            webpageUrl = targetUrl,
-                            description = "TikTok watermark-free video and original audio stream.",
-                            formats = if (formats.isNotEmpty()) formats else generateSocialFormats(title, playUrl)
-                        )
-                    }
-                }
-            }
-
-            // Cobalt Failover for TikTok
-            val cobaltPayload = JSONObject().apply {
-                put("url", targetUrl)
-                put("videoQuality", "720")
-                put("downloadMode", "auto")
-            }.toString()
-
-            val cobaltReq = Request.Builder()
-                .url("https://cobalt-latest-a04h.onrender.com")
-                .post(cobaltPayload.toRequestBody("application/json".toMediaType()))
-                .addHeader("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
-                .addHeader("Accept", "application/json")
-                .build()
-
-            val cobaltResp = okHttpClient.newCall(cobaltReq).execute()
-            if (cobaltResp.isSuccessful) {
-                val cBody = cobaltResp.body?.string() ?: ""
-                if (cBody.startsWith("{")) {
-                    val cJson = JSONObject(cBody)
-                    val streamUrl = cJson.optString("url", "")
-                    if (streamUrl.isNotBlank()) {
-                        val videoId = "tiktok_${System.currentTimeMillis() % 10000}"
-                        val filename = cJson.optString("filename", "TikTok Video")
-                        return VideoInfoResponse(
-                            id = videoId,
-                            title = filename,
-                            thumbnail = null,
-                            duration = 30L,
-                            durationString = "00:30",
-                            uploader = "TikTok Creator",
-                            extractor = "TikTok",
-                            webpageUrl = targetUrl,
-                            description = "TikTok watermark-free direct stream.",
-                            formats = listOf(
-                                FormatInfo(
-                                    formatId = "cobalt_hd",
-                                    formatNote = "HD 720p • Watermark-Free Direct Stream",
-                                    resolution = "720x1280",
-                                    width = 720,
-                                    height = 1280,
-                                    fps = 30,
-                                    ext = "mp4",
-                                    vcodec = "h264",
-                                    acodec = "aac",
-                                    tbr = 2000.0,
-                                    url = streamUrl
-                                )
-                            )
-                        )
-                    }
-                }
-            }
-        } catch (_: Exception) {}
-        return null
+    private fun extractTikTokVideo(tiktokUrl: String): VideoInfoResponse? {
+        return kotlinx.coroutines.runBlocking(Dispatchers.IO) {
+            extractTikTokVideoFast(tiktokUrl)
+        }
     }
 
     /**

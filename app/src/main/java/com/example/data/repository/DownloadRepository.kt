@@ -33,8 +33,8 @@ class DownloadRepository(
     private val downloadDao: DownloadDao,
     private val ytDlpClient: YtDlpClient = YtDlpClient(),
     private val okHttpClient: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(30, TimeUnit.SECONDS)
-        .readTimeout(60, TimeUnit.SECONDS)
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(25, TimeUnit.SECONDS)
         .callTimeout(0, TimeUnit.SECONDS)
         .retryOnConnectionFailure(true)
         .followRedirects(true)
@@ -200,7 +200,10 @@ class DownloadRepository(
                 val candidateUrls = mutableListOf<String>()
 
                 // Check if this is a YouTube stream (or unresolved / Invidious stream), resolve the direct download URL
-                val isYouTubeStream = primaryUrl.startsWith("yt_loader:") ||
+                val isAlreadyCobaltTunnel = primaryUrl.contains("cobalt-latest-a04h.onrender.com/tunnel", ignoreCase = true) ||
+                        primaryUrl.contains("cobalt-latest-a04h.onrender.com/stream", ignoreCase = true)
+                val isYouTubeStream = !isAlreadyCobaltTunnel && (
+                        primaryUrl.startsWith("yt_loader:") ||
                         primaryUrl.contains("loader.to") ||
                         primaryUrl.contains("inv.tux.pizza") ||
                         primaryUrl.contains("latest_version") ||
@@ -208,6 +211,7 @@ class DownloadRepository(
                         primaryUrl.contains("invidious") ||
                         primaryUrl.contains("googlevideo.com") ||
                         ((item.sourceUrl.contains("youtube.com") || item.sourceUrl.contains("youtu.be")) && !primaryUrl.contains("savenow.to") && !primaryUrl.contains("piped"))
+                )
 
                 if (isYouTubeStream) {
                     val directResolved = ytDlpClient.resolveYouTubeDirectStream(

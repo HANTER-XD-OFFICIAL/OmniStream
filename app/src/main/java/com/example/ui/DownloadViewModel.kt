@@ -21,6 +21,8 @@ import com.example.data.local.MediaType
 import com.example.data.repository.AppSettings
 import com.example.data.repository.DownloadRepository
 import com.example.data.repository.SettingsRepository
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -37,6 +39,14 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
     private val settingsRepo = SettingsRepository(application)
     private val ytDlpClient = YtDlpClient()
     private val telegramBotClient = TelegramBotClient()
+    private var fetchJob: Job? = null
+    private var sizeEnrichJob: Job? = null
+
+    init {
+        viewModelScope.launch {
+            ytDlpClient.warmUpConnections()
+        }
+    }
 
     val settings: StateFlow<AppSettings> = settingsRepo.settings
 
@@ -249,7 +259,11 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
             return
         }
 
-        viewModelScope.launch {
+        // Cancel any previous in-flight analysis so the newest pasted link runs immediately
+        fetchJob?.cancel()
+        sizeEnrichJob?.cancel()
+
+        fetchJob = viewModelScope.launch {
             _isFetching.value = true
             _fetchError.value = null
             _videoInfo.value = null
@@ -261,7 +275,8 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
                     url = url,
                     baseUrl = currentSettings.customApiUrl,
                     authToken = currentSettings.authToken,
-                    extraArgs = currentSettings.extraCliFlags
+                    extraArgs = currentSettings.extraCliFlags,
+                    includeSizeProbe = false
                 )
                 _videoInfo.value = info
 
@@ -272,9 +287,27 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
                     ?: info.formats.firstOrNull()
                 _selectedFormat.value = matching
 
+                // Mark fetching done IMMEDIATELY so the user sees the card & buttons right away
+                _isFetching.value = false
+
+                // Silently fill in real CDN file sizes in the background
+                sizeEnrichJob = launch {
+                    try {
+                        val enriched = ytDlpClient.enrichVideoSizesInBackground(info)
+                        if (_videoInfo.value?.webpageUrl == info.webpageUrl && _videoInfo.value?.id == info.id) {
+                            _videoInfo.value = enriched
+                            val currentSelId = _selectedFormat.value?.formatId
+                            if (currentSelId != null) {
+                                _selectedFormat.value = enriched.formats.find { it.formatId == currentSelId } ?: _selectedFormat.value
+                            }
+                        }
+                    } catch (_: CancellationException) {
+                    } catch (_: Exception) {}
+                }
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (e: Exception) {
                 _fetchError.value = e.localizedMessage ?: "Failed to extract media information"
-            } finally {
                 _isFetching.value = false
             }
         }

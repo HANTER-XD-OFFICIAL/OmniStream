@@ -8,7 +8,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 data class AppSettings(
-    val customApiUrl: String = "https://omnistream-api.alexraselchodhury.workers.dev",
+    val customApiUrl: String = "https://cobalt-latest-a04h.onrender.com",
     val authToken: String = "",
     val defaultVideoQuality: String = "4K 60 FPS",
     val defaultAudioFormat: String = "MP3 320 kbps",
@@ -32,10 +32,10 @@ class SettingsRepository(context: Context) {
     val settings: StateFlow<AppSettings> = _settings.asStateFlow()
 
     private fun loadSettings(): AppSettings {
-        val savedUrl = prefs.getString("custom_api_url", "https://omnistream-api.alexraselchodhury.workers.dev")
-        val effectiveUrl = if (savedUrl.isNullOrBlank() || savedUrl.contains(".local") || savedUrl.contains("192.168.") || savedUrl == "https://cobalt-latest-a04h.onrender.com" || savedUrl.contains("muddy-scene-0ff7")) {
-            prefs.edit().putString("custom_api_url", "https://omnistream-api.alexraselchodhury.workers.dev").apply()
-            "https://omnistream-api.alexraselchodhury.workers.dev"
+        val savedUrl = prefs.getString("custom_api_url", "https://cobalt-latest-a04h.onrender.com")
+        val effectiveUrl = if (savedUrl.isNullOrBlank() || savedUrl.contains(".local") || savedUrl.contains("192.168.") || savedUrl.contains("muddy-scene-0ff7") || savedUrl == "https://omnistream-api.alexraselchodhury.workers.dev") {
+            prefs.edit().putString("custom_api_url", "https://cobalt-latest-a04h.onrender.com").apply()
+            "https://cobalt-latest-a04h.onrender.com"
         } else {
             savedUrl
         }
