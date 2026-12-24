@@ -48,7 +48,9 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import com.example.data.api.formatMediaSize
 import java.io.File
 import androidx.compose.ui.Alignment
@@ -65,6 +67,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import com.example.data.api.VideoFrameThumbnailHelper
 import com.example.data.local.DownloadEntity
 import com.example.data.local.DownloadStatus
 import com.example.data.local.MediaType
@@ -318,16 +321,23 @@ fun DownloadItemCard(
                         .background(if (isAudio) NeonPurple.copy(alpha = 0.15f) else CyanBright.copy(alpha = 0.15f)),
                     contentAlignment = Alignment.Center
                 ) {
-                    if (item.thumbnailUrl.isNotBlank()) {
+                    val thumbData = VideoFrameThumbnailHelper.toCoilModelData(item.thumbnailUrl)
+                    var thumbFailed by remember(item.thumbnailUrl) { mutableStateOf(false) }
+                    if (thumbData != null && !thumbFailed) {
+                        val thumbHeaders = remember(item.sourceUrl, item.thumbnailUrl) {
+                            VideoFrameThumbnailHelper.getImageHeaders(item.sourceUrl, item.thumbnailUrl)
+                        }
                         AsyncImage(
                             model = ImageRequest.Builder(LocalContext.current)
-                                .data(item.thumbnailUrl)
-                                .addHeader("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
-                                .addHeader("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
+                                .data(thumbData)
+                                .apply {
+                                    thumbHeaders.forEach { (k, v) -> addHeader(k, v) }
+                                }
                                 .crossfade(true)
                                 .build(),
                             contentDescription = item.title,
                             contentScale = ContentScale.Crop,
+                            onError = { thumbFailed = true },
                             modifier = Modifier.fillMaxSize()
                         )
                     } else {

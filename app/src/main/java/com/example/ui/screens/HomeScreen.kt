@@ -114,6 +114,7 @@ import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.example.data.api.FormatInfo
 import com.example.data.api.TelegramBotClient
+import com.example.data.api.VideoFrameThumbnailHelper
 import com.example.ui.DownloadViewModel
 import com.example.ui.components.PlatformDetector
 import com.example.ui.components.QualityMatrixView
@@ -149,6 +150,7 @@ fun HomeScreen(
     val context = LocalContext.current
     val urlInput by viewModel.urlInput.collectAsStateWithLifecycle()
     val isFetching by viewModel.isFetching.collectAsStateWithLifecycle()
+    val isLoadingThumbnail by viewModel.isLoadingThumbnail.collectAsStateWithLifecycle()
     val fetchError by viewModel.fetchError.collectAsStateWithLifecycle()
     val videoInfo by viewModel.videoInfo.collectAsStateWithLifecycle()
     val selectedFormat by viewModel.selectedFormat.collectAsStateWithLifecycle()
@@ -939,16 +941,33 @@ fun HomeScreen(
                                 },
                             contentAlignment = Alignment.Center
                         ) {
-                            if (!info.thumbnail.isNullOrBlank()) {
+                            val thumbData = VideoFrameThumbnailHelper.toCoilModelData(info.thumbnail)
+                            var thumbFailedKey by remember(info.webpageUrl) { mutableStateOf<String?>(null) }
+                            var fallbackTriggeredKey by remember(info.webpageUrl) { mutableStateOf<String?>(null) }
+                            val currentThumbKey = info.thumbnail
+                            val hasRenderableThumb = thumbData != null && thumbFailedKey != currentThumbKey
+
+                            if (hasRenderableThumb) {
+                                val thumbHeaders = remember(info.webpageUrl, info.thumbnail) {
+                                    VideoFrameThumbnailHelper.getImageHeaders(info.webpageUrl, info.thumbnail)
+                                }
                                 AsyncImage(
                                     model = ImageRequest.Builder(LocalContext.current)
-                                        .data(info.thumbnail)
-                                        .addHeader("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
-                                        .addHeader("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
+                                        .data(thumbData)
+                                        .apply {
+                                            thumbHeaders.forEach { (k, v) -> addHeader(k, v) }
+                                        }
                                         .crossfade(true)
                                         .build(),
                                     contentDescription = info.title,
                                     contentScale = ContentScale.Crop,
+                                    onError = {
+                                        if (currentThumbKey != null && fallbackTriggeredKey != currentThumbKey) {
+                                            thumbFailedKey = currentThumbKey
+                                            fallbackTriggeredKey = currentThumbKey
+                                            viewModel.resolveThumbnailFallbackOnError(info)
+                                        }
+                                    },
                                     modifier = Modifier.fillMaxSize()
                                 )
 
@@ -992,16 +1011,28 @@ fun HomeScreen(
                                             .border(1.dp, CyanBright.copy(alpha = 0.5f), CircleShape),
                                         contentAlignment = Alignment.Center
                                     ) {
-                                        Icon(
-                                            imageVector = Icons.Default.PlayArrow,
-                                            contentDescription = null,
-                                            tint = CyanBright,
-                                            modifier = Modifier.size(32.dp)
-                                        )
+                                        if (isLoadingThumbnail) {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(24.dp),
+                                                color = CyanBright,
+                                                strokeWidth = 2.4.dp
+                                            )
+                                        } else {
+                                            Icon(
+                                                imageVector = Icons.Default.PlayArrow,
+                                                contentDescription = null,
+                                                tint = CyanBright,
+                                                modifier = Modifier.size(32.dp)
+                                            )
+                                        }
                                     }
                                     Spacer(modifier = Modifier.height(8.dp))
                                     Text(
-                                        text = "${info.extractor ?: "Media"} Stream Verified",
+                                        text = if (isLoadingThumbnail) {
+                                            "Loading preview banner..."
+                                        } else {
+                                            "${info.extractor ?: "Media"} Stream Verified"
+                                        },
                                         color = TextSecondary,
                                         style = MaterialTheme.typography.labelMedium
                                     )

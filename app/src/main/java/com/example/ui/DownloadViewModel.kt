@@ -11,6 +11,7 @@ import com.example.data.api.SecureTokenStore
 import com.example.data.api.TelegramBotClient
 import com.example.data.api.TelegramBotInfo
 import com.example.data.api.TelegramBotResult
+import com.example.data.api.VideoFrameThumbnailHelper
 import com.example.data.api.VideoInfoResponse
 import com.example.data.api.YtDlpClient
 import com.example.data.api.formatMediaSize
@@ -41,6 +42,10 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
     private val telegramBotClient = TelegramBotClient()
     private var fetchJob: Job? = null
     private var sizeEnrichJob: Job? = null
+    private var metaEnrichJob: Job? = null
+
+    private val _isLoadingThumbnail = MutableStateFlow(false)
+    val isLoadingThumbnail: StateFlow<Boolean> = _isLoadingThumbnail.asStateFlow()
 
     init {
         viewModelScope.launch {
@@ -262,9 +267,11 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
         // Cancel any previous in-flight analysis so the newest pasted link runs immediately
         fetchJob?.cancel()
         sizeEnrichJob?.cancel()
+        metaEnrichJob?.cancel()
 
         fetchJob = viewModelScope.launch {
             _isFetching.value = true
+            _isLoadingThumbnail.value = false
             _fetchError.value = null
             _videoInfo.value = null
             _selectedFormat.value = null
@@ -290,15 +297,70 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
                 // Mark fetching done IMMEDIATELY so the user sees the card & buttons right away
                 _isFetching.value = false
 
-                // Silently fill in real CDN file sizes in the background
+                // 1. Background metadata/thumbnail enrichment (zero delay to initial card, guarantees real banner + title!)
+                if (ytDlpClient.needsMetadataOrThumbnailEnrichment(info)) {
+                    _isLoadingThumbnail.value = info.thumbnail.isNullOrBlank()
+                    metaEnrichJob = launch {
+                        try {
+                            val enrichedMeta = ytDlpClient.enrichMetadataAndThumbnailInBackground(info)
+                            val current = _videoInfo.value
+                            if (current != null && current.webpageUrl == info.webpageUrl) {
+                                // Preserve any already-probed file sizes
+                                val mergedFormats = enrichedMeta.formats.map { f ->
+                                    val existingSize = current.formats.find { it.formatId == f.formatId }?.filesize
+                                    if ((f.filesize ?: 0L) <= 0L && (existingSize ?: 0L) > 0L) {
+                                        f.copy(filesize = existingSize)
+                                    } else f
+                                }
+                                var finalInfo = enrichedMeta.copy(formats = mergedFormats)
+
+                                // Universal fallback: if still no thumbnail URL, grab a REAL video frame from the stream!
+                                if (finalInfo.thumbnail.isNullOrBlank()) {
+                                    val framePath = extractBestVideoFrame(finalInfo)
+                                    if (!framePath.isNullOrBlank()) {
+                                        finalInfo = finalInfo.copy(thumbnail = framePath)
+                                    }
+                                }
+
+                                _videoInfo.value = finalInfo
+                                val currentSelId = _selectedFormat.value?.formatId
+                                if (currentSelId != null) {
+                                    _selectedFormat.value = finalInfo.formats.find { it.formatId == currentSelId }
+                                        ?: finalInfo.formats.firstOrNull { !it.isAudioOnly }
+                                        ?: finalInfo.formats.firstOrNull()
+                                }
+                            }
+                        } catch (_: CancellationException) {
+                        } catch (_: Exception) {
+                        } finally {
+                            _isLoadingThumbnail.value = false
+                        }
+                    }
+                }
+
+                // 2. Silently fill in real CDN file sizes in the background
                 sizeEnrichJob = launch {
                     try {
-                        val enriched = ytDlpClient.enrichVideoSizesInBackground(info)
-                        if (_videoInfo.value?.webpageUrl == info.webpageUrl && _videoInfo.value?.id == info.id) {
-                            _videoInfo.value = enriched
+                        val enrichedSizes = ytDlpClient.enrichVideoSizesInBackground(info)
+                        val current = _videoInfo.value
+                        if (current != null && current.webpageUrl == info.webpageUrl) {
+                            val sizeByUrl = enrichedSizes.formats
+                                .mapNotNull { f -> val u = f.url; val s = f.filesize; if (u != null && s != null && s > 0L) u to s else null }
+                                .toMap()
+                            val sizeById = enrichedSizes.formats
+                                .mapNotNull { f -> val s = f.filesize; if (s != null && s > 0L) f.formatId to s else null }
+                                .toMap()
+                            val updatedFormats = current.formats.map { f ->
+                                val realSize = sizeByUrl[f.url] ?: sizeById[f.formatId]
+                                if ((f.filesize ?: 0L) <= 0L && realSize != null && realSize > 0L) {
+                                    f.copy(filesize = realSize, filesizeApprox = null)
+                                } else f
+                            }
+                            val updated = current.copy(formats = updatedFormats)
+                            _videoInfo.value = updated
                             val currentSelId = _selectedFormat.value?.formatId
                             if (currentSelId != null) {
-                                _selectedFormat.value = enriched.formats.find { it.formatId == currentSelId } ?: _selectedFormat.value
+                                _selectedFormat.value = updated.formats.find { it.formatId == currentSelId } ?: _selectedFormat.value
                             }
                         }
                     } catch (_: CancellationException) {
@@ -309,8 +371,60 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
             } catch (e: Exception) {
                 _fetchError.value = e.localizedMessage ?: "Failed to extract media information"
                 _isFetching.value = false
+                _isLoadingThumbnail.value = false
             }
         }
+    }
+
+    /**
+     * Triggered when Coil fails to load a remote thumbnail URL (e.g. HTTP 403/404 or expired CDN signature).
+     * Automatically extracts and caches a real frame from the playable video stream.
+     */
+    fun resolveThumbnailFallbackOnError(info: VideoInfoResponse) {
+        viewModelScope.launch {
+            if (_videoInfo.value?.webpageUrl != info.webpageUrl) return@launch
+            if (VideoFrameThumbnailHelper.isLocalFilePath(info.thumbnail)) return@launch
+
+            _isLoadingThumbnail.value = true
+            try {
+                // First try extracting a real frame straight from the stream URL (works offline-style for any CDN/Cobalt tunnel)
+                var fallbackThumb = extractBestVideoFrame(info)
+
+                // If frame extraction didn't yield a bitmap, try refreshing metadata from source platform
+                if (fallbackThumb.isNullOrBlank()) {
+                    val refreshed = ytDlpClient.enrichMetadataAndThumbnailInBackground(info.copy(thumbnail = null))
+                    if (!refreshed.thumbnail.isNullOrBlank() && refreshed.thumbnail != info.thumbnail) {
+                        fallbackThumb = refreshed.thumbnail
+                    }
+                }
+
+                val current = _videoInfo.value
+                if (!fallbackThumb.isNullOrBlank() && current != null && current.webpageUrl == info.webpageUrl) {
+                    _videoInfo.value = current.copy(thumbnail = fallbackThumb)
+                }
+            } catch (_: Exception) {
+            } finally {
+                _isLoadingThumbnail.value = false
+            }
+        }
+    }
+
+    private suspend fun extractBestVideoFrame(info: VideoInfoResponse): String? {
+        val candidateStreams = info.formats
+            .filter { !it.isAudioOnly }
+            .mapNotNull { it.url }
+            .filter { (it.startsWith("http://") || it.startsWith("https://")) && !it.startsWith("yt_loader:") }
+            .distinct()
+            .take(2)
+        for (stream in candidateStreams) {
+            val frame = VideoFrameThumbnailHelper.extractAndCacheFrame(
+                context = getApplication(),
+                streamUrl = stream,
+                pageUrl = info.webpageUrl
+            )
+            if (!frame.isNullOrBlank()) return frame
+        }
+        return null
     }
 
     fun selectFormat(format: FormatInfo) {

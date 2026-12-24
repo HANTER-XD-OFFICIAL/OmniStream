@@ -446,6 +446,235 @@ class YtDlpClient(
             enriched
         }
 
+    fun needsMetadataOrThumbnailEnrichment(info: VideoInfoResponse): Boolean {
+        val t = info.title.trim()
+        val thumbMissing = info.thumbnail.isNullOrBlank()
+        val titleGeneric = t.isBlank() ||
+            t.startsWith("tiktok_", ignoreCase = true) ||
+            t.startsWith("facebook_", ignoreCase = true) ||
+            t.startsWith("instagram_", ignoreCase = true) ||
+            t.startsWith("twitter_", ignoreCase = true) ||
+            t.startsWith("reddit_", ignoreCase = true) ||
+            t.startsWith("Media Download", ignoreCase = true) ||
+            t.equals("TikTok Video", ignoreCase = true) ||
+            t.equals("Facebook Video", ignoreCase = true) ||
+            t.equals("Instagram Video", ignoreCase = true) ||
+            t.equals("Pinterest Video", ignoreCase = true) ||
+            t.equals("Pinterest Video / Pin", ignoreCase = true) ||
+            t.startsWith("YouTube Video (", ignoreCase = true)
+        val authorGeneric = info.uploader.isNullOrBlank() ||
+            info.uploader.equals("TikTok Creator", ignoreCase = true) ||
+            info.uploader.equals("Creator", ignoreCase = true) ||
+            info.uploader.equals("Web Stream", ignoreCase = true)
+        return thumbMissing || titleGeneric || authorGeneric
+    }
+
+    /**
+     * Fetches authentic thumbnail/banner, title, creator, and duration in the background
+     * without delaying initial stream card rendering.
+     */
+    suspend fun enrichMetadataAndThumbnailInBackground(info: VideoInfoResponse): VideoInfoResponse =
+        withContext(Dispatchers.IO) {
+            val rawUrl = info.webpageUrl?.trim().orEmpty()
+            if (rawUrl.isBlank() || !rawUrl.startsWith("http")) return@withContext info
+            val lower = rawUrl.lowercase()
+
+            // 1. YouTube: ensure reliable thumbnail URL (hqdefault never 404s)
+            val ytId = extractYouTubeId(rawUrl)
+            if (ytId != null && info.thumbnail.isNullOrBlank()) {
+                val updated = info.copy(thumbnail = "https://i.ytimg.com/vi/$ytId/hqdefault.jpg")
+                putCachedInfo(rawUrl, updated)
+                return@withContext updated
+            }
+
+            // 2. TikTok / Douyin: query TikWM (including numeric video ID parsed from Cobalt filename!)
+            if ("tiktok.com" in lower || "douyin.com" in lower || info.extractor.equals("TikTok", ignoreCase = true)) {
+                val candidateUrls = mutableListOf(rawUrl)
+                val idFromTitle = Regex("""(\d{15,22})""").find(info.title)?.groupValues?.get(1)
+                if (!idFromTitle.isNullOrBlank()) {
+                    val synthetic = "https://www.tiktok.com/@tiktok/video/$idFromTitle"
+                    if (synthetic !in candidateUrls) candidateUrls.add(synthetic)
+                }
+
+                for (candUrl in candidateUrls) {
+                    val tikwmRich = queryTikWmFull(candUrl, timeoutMs = 6000L)
+                    if (tikwmRich != null) {
+                        val mergedFormats = if (tikwmRich.formats.any { !it.url.isNullOrBlank() }) {
+                            val existingByUrl = info.formats.mapNotNull { it.url }.toSet()
+                            val additions = tikwmRich.formats.filter { it.url != null && it.url !in existingByUrl }
+                            (tikwmRich.formats + info.formats.filter { it.url !in tikwmRich.formats.mapNotNull { f -> f.url }.toSet() })
+                                .distinctBy { it.formatId }
+                                .ifEmpty { info.formats }
+                        } else {
+                            info.formats
+                        }
+                        val merged = info.copy(
+                            id = if (info.id.startsWith("tiktok_")) tikwmRich.id else info.id,
+                            title = if (tikwmRich.title.isNotBlank()) tikwmRich.title else info.title,
+                            thumbnail = tikwmRich.thumbnail?.takeIf { it.startsWith("http") } ?: info.thumbnail,
+                            duration = if ((tikwmRich.duration ?: 0L) > 0L) tikwmRich.duration else info.duration,
+                            durationString = if (!tikwmRich.durationString.isNullOrBlank()) tikwmRich.durationString else info.durationString,
+                            uploader = if (!tikwmRich.uploader.isNullOrBlank()) tikwmRich.uploader else info.uploader,
+                            formats = mergedFormats
+                        )
+                        putCachedInfo(rawUrl, merged)
+                        return@withContext merged
+                    }
+                }
+            }
+
+            // 3. Universal real metadata fetch for Instagram, Facebook, X, Pinterest, Reddit, etc.
+            val meta = withTimeoutOrNull(7500L) {
+                try { fetchRealPlatformMetadata(rawUrl) } catch (_: Exception) { null }
+            } ?: return@withContext info
+
+            val cleanMetaThumb = meta.thumbnail?.let { cleanHtmlEntities(it).trim() }?.takeIf { it.startsWith("http") }
+            val currentThumb = info.thumbnail?.takeIf { it.isNotBlank() }
+            val finalThumb = when {
+                !cleanMetaThumb.isNullOrBlank() && (currentThumb.isNullOrBlank() || currentThumb.contains("media/?size=l")) -> cleanMetaThumb
+                else -> currentThumb ?: cleanMetaThumb
+            }
+
+            val titleIsGeneric = info.title.startsWith("tiktok_", ignoreCase = true) ||
+                info.title.startsWith("facebook_", ignoreCase = true) ||
+                info.title.startsWith("instagram_", ignoreCase = true) ||
+                info.title.startsWith("Media Download", ignoreCase = true) ||
+                info.title.equals("TikTok Video", ignoreCase = true) ||
+                info.title.equals("Facebook Video", ignoreCase = true) ||
+                info.title.equals("Pinterest Video", ignoreCase = true)
+
+            val updated = info.copy(
+                title = if (titleIsGeneric && meta.title.isNotBlank()) meta.title else info.title,
+                thumbnail = finalThumb,
+                uploader = if ((info.uploader.isNullOrBlank() || info.uploader.contains("Creator", ignoreCase = true)) && meta.author.isNotBlank()) meta.author else info.uploader,
+                duration = if ((info.duration ?: 0L) <= 30L && meta.durationSeconds > 0L && meta.durationSeconds != 180L) meta.durationSeconds else info.duration,
+                durationString = if ((info.duration ?: 0L) <= 30L && meta.durationSeconds > 0L && meta.durationSeconds != 180L) meta.durationString else info.durationString
+            )
+            putCachedInfo(rawUrl, updated)
+            updated
+        }
+
+    private fun queryTikWmFull(targetUrl: String, timeoutMs: Long = 5000L): VideoInfoResponse? {
+        val endpoints = listOf("https://www.tikwm.com/api/", "https://tikwm.com/api/")
+        val client = okHttpClient.newBuilder()
+            .connectTimeout(4, TimeUnit.SECONDS)
+            .readTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+            .callTimeout(timeoutMs + 1000L, TimeUnit.MILLISECONDS)
+            .build()
+
+        for (endpoint in endpoints) {
+            try {
+                val apiUrl = "$endpoint?url=" + Uri.encode(targetUrl)
+                val request = Request.Builder()
+                    .url(apiUrl)
+                    .addHeader("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+                    .addHeader("Accept", "application/json")
+                    .build()
+                client.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) return@use
+                    val body = response.body?.string() ?: return@use
+                    if (!body.startsWith("{")) return@use
+                    val json = JSONObject(body)
+                    if (json.optInt("code", -1) != 0 || !json.has("data")) return@use
+                    val data = json.getJSONObject("data")
+                    val videoId = data.optString("id", "tiktok_${System.currentTimeMillis() % 10000}")
+                    val title = cleanHtmlEntities(data.optString("title", "TikTok Trending Video").ifBlank { "TikTok Video ($videoId)" })
+                    val rawCover = data.optString("origin_cover", "").ifBlank { data.optString("cover", "") }
+                    val coverUrl = cleanHtmlEntities(rawCover).trim().let {
+                        when {
+                            it.startsWith("http") -> it
+                            it.startsWith("/") -> "https://www.tikwm.com$it"
+                            else -> ""
+                        }
+                    }
+                    val duration = data.optLong("duration", 30L).coerceAtLeast(1L)
+                    val authorObj = data.optJSONObject("author")
+                    val nickname = authorObj?.optString("nickname", "").orEmpty().trim()
+                    val uniqueId = authorObj?.optString("unique_id", "").orEmpty().trim()
+                    val author = when {
+                        nickname.isNotBlank() && uniqueId.isNotBlank() -> "$nickname (@$uniqueId)"
+                        nickname.isNotBlank() -> nickname
+                        uniqueId.isNotBlank() -> "@$uniqueId"
+                        else -> "TikTok Creator"
+                    }
+
+                    val playUrl = data.optString("play", "")
+                    val hdPlayUrl = data.optString("hdplay", playUrl)
+                    val musicUrl = data.optString("music", "")
+                    val hdSize = data.optLong("hd_size", 0L).takeIf { it > 0L }
+                    val sdSize = data.optLong("size", 0L).takeIf { it > 0L }
+
+                    val formats = mutableListOf<FormatInfo>()
+                    if (hdPlayUrl.isNotBlank()) {
+                        formats.add(
+                            FormatInfo(
+                                formatId = "tt_hd",
+                                formatNote = "HD 1080p • No Watermark Master Stream",
+                                resolution = "1080x1920",
+                                width = 1080,
+                                height = 1920,
+                                fps = 30,
+                                ext = "mp4",
+                                vcodec = "h264",
+                                acodec = "aac",
+                                filesize = hdSize,
+                                tbr = 3000.0,
+                                url = if (hdPlayUrl.startsWith("http")) hdPlayUrl else "https://www.tikwm.com$hdPlayUrl"
+                            )
+                        )
+                    }
+                    if (playUrl.isNotBlank()) {
+                        formats.add(
+                            FormatInfo(
+                                formatId = "tt_sd",
+                                formatNote = "Standard 720p • Watermark-Free Direct Stream",
+                                resolution = "720x1280",
+                                width = 720,
+                                height = 1280,
+                                fps = 30,
+                                ext = "mp4",
+                                vcodec = "h264",
+                                acodec = "aac",
+                                filesize = sdSize,
+                                tbr = 1500.0,
+                                url = if (playUrl.startsWith("http")) playUrl else "https://www.tikwm.com$playUrl"
+                            )
+                        )
+                    }
+                    if (musicUrl.isNotBlank()) {
+                        formats.add(
+                            FormatInfo(
+                                formatId = "tt_audio",
+                                formatNote = "Audio • Original Sound MP3 (320 kbps)",
+                                resolution = "Audio Only",
+                                ext = "mp3",
+                                vcodec = "none",
+                                acodec = "mp3",
+                                abr = 320.0,
+                                url = if (musicUrl.startsWith("http")) musicUrl else "https://www.tikwm.com$musicUrl"
+                            )
+                        )
+                    }
+
+                    val durStr = String.format(java.util.Locale.US, "%02d:%02d", duration / 60, duration % 60)
+                    return VideoInfoResponse(
+                        id = videoId,
+                        title = title,
+                        thumbnail = coverUrl.ifBlank { null },
+                        duration = duration,
+                        durationString = durStr,
+                        uploader = author,
+                        extractor = "TikTok",
+                        webpageUrl = targetUrl,
+                        description = "TikTok watermark-free video and original audio stream.",
+                        formats = if (formats.isNotEmpty()) formats else generateSocialFormats(title, playUrl)
+                    )
+                }
+            } catch (_: Exception) {}
+        }
+        return null
+    }
+
     /**
      * Enriches every FormatInfo containing a direct http/https stream URL with the REAL byte size
      * reported by the remote media server via parallel HTTP HEAD / Range(0-0) probes.
@@ -695,73 +924,11 @@ class YtDlpClient(
         val ytMatch = Regex("""(?:youtube\.com\/(?:[^\/]+\/.+\/|(?:v|e(?:mbed)?)\/|.*[?&]v=)|youtu\.be\/|youtube\.com\/shorts\/)([a-zA-Z0-9_-]{11})""").find(trimmed)
         if (ytMatch != null) {
             val videoId = ytMatch.groupValues[1]
-            resolvedThumbnail = "https://i.ytimg.com/vi/$videoId/maxresdefault.jpg"
+            resolvedThumbnail = "https://i.ytimg.com/vi/$videoId/hqdefault.jpg"
             try {
                 val oembedUrl = "https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v=$videoId&format=json"
                 val req = Request.Builder().url(oembedUrl).addHeader("User-Agent", "Mozilla/5.0").build()
-                val resp = okHttpClient.newCall(req).execute()
-                if (resp.isSuccessful) {
-                    val body = resp.body?.string() ?: ""
-                    if (body.startsWith("{")) {
-                        val json = JSONObject(body)
-                        val t = json.optString("title", "")
-                        if (t.isNotBlank()) resolvedTitle = cleanHtmlEntities(t)
-                        val a = json.optString("author_name", "")
-                        if (a.isNotBlank()) resolvedAuthor = cleanHtmlEntities(a)
-                    }
-                }
-            } catch (_: Exception) {}
-        }
-
-        // 2. TikTok / Douyin
-        else if ("tiktok.com" in lower || "douyin.com" in lower) {
-            // First query TikWM public API which resolves shortlinks (vm.tiktok.com) and gives authentic 100% video cover & author
-            try {
-                val tikwmUrl = "https://www.tikwm.com/api/?url=" + Uri.encode(trimmed)
-                val req = Request.Builder().url(tikwmUrl).addHeader("User-Agent", "Mozilla/5.0").build()
-                val resp = okHttpClient.newCall(req).execute()
-                if (resp.isSuccessful) {
-                    val body = resp.body?.string() ?: ""
-                    if (body.startsWith("{")) {
-                        val json = JSONObject(body)
-                        if (json.optInt("code", -1) == 0) {
-                            val data = json.optJSONObject("data")
-                            if (data != null) {
-                                val t = data.optString("title", "")
-                                if (t.isNotBlank()) resolvedTitle = cleanHtmlEntities(t)
-                                val authorObj = data.optJSONObject("author")
-                                val authorNickname = authorObj?.optString("nickname", "")
-                                val authorUnique = authorObj?.optString("unique_id", "")
-                                if (!authorNickname.isNullOrBlank()) {
-                                    resolvedAuthor = "@$authorUnique ($authorNickname)"
-                                } else if (!authorUnique.isNullOrBlank()) {
-                                    resolvedAuthor = "@$authorUnique"
-                                }
-                                val cover = data.optString("origin_cover", "").ifBlank { data.optString("cover", "") }
-                                if (cover.isNotBlank()) resolvedThumbnail = cover
-                                val d = data.optLong("duration", 0L)
-                                if (d > 0) durationSec = d
-                            }
-                        }
-                    }
-                }
-            } catch (_: Exception) {}
-
-            // Fallback: Follow redirects for short URL then call official oEmbed
-            if (resolvedThumbnail.isNullOrBlank() || resolvedTitle.isNullOrBlank()) {
-                try {
-                    var canonicalUrl = trimmed
-                    if ("vm.tiktok.com" in lower || "vt.tiktok.com" in lower) {
-                        val headReq = Request.Builder().url(trimmed).addHeader("User-Agent", "Mozilla/5.0").build()
-                        val headResp = okHttpClient.newCall(headReq).execute()
-                        val finalUrl = headResp.request.url.toString()
-                        if (finalUrl.isNotBlank() && "tiktok.com" in finalUrl) {
-                            canonicalUrl = finalUrl
-                        }
-                    }
-                    val oembedUrl = "https://www.tiktok.com/oembed?url=" + Uri.encode(canonicalUrl)
-                    val req = Request.Builder().url(oembedUrl).addHeader("User-Agent", "Mozilla/5.0").build()
-                    val resp = okHttpClient.newCall(req).execute()
+                fastApiClient.newCall(req).execute().use { resp ->
                     if (resp.isSuccessful) {
                         val body = resp.body?.string() ?: ""
                         if (body.startsWith("{")) {
@@ -770,8 +937,49 @@ class YtDlpClient(
                             if (t.isNotBlank()) resolvedTitle = cleanHtmlEntities(t)
                             val a = json.optString("author_name", "")
                             if (a.isNotBlank()) resolvedAuthor = cleanHtmlEntities(a)
-                            val thumb = json.optString("thumbnail_url", "")
-                            if (thumb.isNotBlank()) resolvedThumbnail = thumb
+                        }
+                    }
+                }
+            } catch (_: Exception) {}
+        }
+
+        // 2. TikTok / Douyin
+        else if ("tiktok.com" in lower || "douyin.com" in lower) {
+            val tikwmFull = queryTikWmFull(trimmed, timeoutMs = 4500L)
+            if (tikwmFull != null) {
+                resolvedTitle = tikwmFull.title
+                resolvedAuthor = tikwmFull.uploader ?: resolvedAuthor
+                resolvedThumbnail = tikwmFull.thumbnail
+                if ((tikwmFull.duration ?: 0L) > 0L) durationSec = tikwmFull.duration!!
+            }
+
+            // Fallback: Follow redirects for short URL then call official oEmbed
+            if (resolvedThumbnail.isNullOrBlank() || resolvedTitle.isNullOrBlank()) {
+                try {
+                    var canonicalUrl = trimmed
+                    if ("vm.tiktok.com" in lower || "vt.tiktok.com" in lower) {
+                        val headReq = Request.Builder().url(trimmed).head().addHeader("User-Agent", "Mozilla/5.0").build()
+                        fastApiClient.newCall(headReq).execute().use { headResp ->
+                            val finalUrl = headResp.request.url.toString()
+                            if (finalUrl.isNotBlank() && "tiktok.com" in finalUrl) {
+                                canonicalUrl = finalUrl
+                            }
+                        }
+                    }
+                    val oembedUrl = "https://www.tiktok.com/oembed?url=" + Uri.encode(canonicalUrl)
+                    val req = Request.Builder().url(oembedUrl).addHeader("User-Agent", "Mozilla/5.0").build()
+                    fastApiClient.newCall(req).execute().use { resp ->
+                        if (resp.isSuccessful) {
+                            val body = resp.body?.string() ?: ""
+                            if (body.startsWith("{")) {
+                                val json = JSONObject(body)
+                                val t = json.optString("title", "")
+                                if (t.isNotBlank() && resolvedTitle.isNullOrBlank()) resolvedTitle = cleanHtmlEntities(t)
+                                val a = json.optString("author_name", "")
+                                if (a.isNotBlank() && resolvedAuthor == "TikTok") resolvedAuthor = cleanHtmlEntities(a)
+                                val thumb = json.optString("thumbnail_url", "")
+                                if (thumb.isNotBlank() && resolvedThumbnail.isNullOrBlank()) resolvedThumbnail = cleanHtmlEntities(thumb).trim()
+                            }
                         }
                     }
                 } catch (_: Exception) {}
@@ -951,8 +1159,8 @@ class YtDlpClient(
                             }
                             val imgObj = data.optJSONObject("image")
                             val imgUrl = imgObj?.optString("url", "") ?: data.optString("image", "")
-                            if (imgUrl.isNotBlank() && imgUrl.length > 200 && !imgUrl.contains("data:image/gif;base64,R0lGODlhAQABA")) {
-                                resolvedThumbnail = imgUrl
+                            if (imgUrl.isNotBlank() && imgUrl.startsWith("http") && !imgUrl.contains("data:image/gif;base64,R0lGODlhAQABA")) {
+                                resolvedThumbnail = cleanHtmlEntities(imgUrl).trim()
                             }
                         }
                     }
@@ -961,7 +1169,7 @@ class YtDlpClient(
         }
 
         val finalTitle = resolvedTitle?.ifBlank { null } ?: deriveTitleFromUrl(trimmed)
-        val finalThumb = resolvedThumbnail?.ifBlank { null }
+        val finalThumb = resolvedThumbnail?.let { cleanHtmlEntities(it).trim() }?.takeIf { it.startsWith("http") }
         val finalDurationStr = String.format(java.util.Locale.US, "%02d:%02d", durationSec / 60, durationSec % 60)
 
         return RealMediaMetadata(
