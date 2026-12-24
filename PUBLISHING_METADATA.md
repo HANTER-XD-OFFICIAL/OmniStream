@@ -13,7 +13,7 @@
 | **App Title (Play Store ≤30 chars)** | `OmniStream Video Downloader` |
 | **Full Branded Name** | `OmniStream Pro - All Video & Audio Downloader` |
 | **Package / Application ID** | `com.aistudio.omnistream.dl` |
-| **Target Version** | `v3.0.0-Beta` (Version Code: `3`) |
+| **Target Version** | `v4.0.0-Beta` (Version Code: `4`) |
 | **Primary Category** | `Video Players & Editors` |
 | **Secondary Category** | `Tools & Utilities` |
 | **Content Rating** | `Everyone (PEGI 3 / ESRB Everyone)` |
@@ -134,10 +134,10 @@ video downloader, all video downloader, mp3 downloader, audio extractor, tiktok 
 
 ---
 
-## 📋 4. Release Notes / "What's New" (v3.0.0-Beta)
+## 📋 4. Release Notes / "What's New" (v4.0.0-Beta)
 
 ```text
-🎉 What's New in OmniStream Pro v3.0.0-Beta (Build 3):
+🎉 What's New in OmniStream Pro v4.0.0-Beta (Build 4):
 • 🎨 True-Black OLED Liquid Glass UI: Deep frosted glass panels, cyan/purple specular refraction borders, crisp white high-contrast typography, and unified dialogs.
 • 💊 Floating Morphing Pill Navigation Dock: Smooth spring-animated pill bar with clean active download counter badge.
 • 📏 Real Server File Size Engine (KB / MB / GB): Live HTTP Content-Length & Content-Range probing eliminates fake sizes and displays accurate KB, MB, or GB values from server & disk.
@@ -170,10 +170,10 @@ When submitting to Google Play Console:
 Use this template for GitHub Releases, Product Hunt, or your official website:
 
 ```markdown
-## OmniStream Pro v3.0.0-Beta Release
+## OmniStream Pro v4.0.0-Beta Release
 
 ### Download APK:
-- **Direct APK**: [OmniStream_v3.0.0-Beta.apk](https://github.com/hanter-xd-official/OmniStream/releases/latest)
+- **Direct APK**: [OmniStream_v4.0.0-Beta.apk](https://github.com/hanter-xd-official/OmniStream/releases/latest)
 - **Web App**: [Launch In-Browser Downloader](https://hanter-xd-official.github.io/OmniStream/)
 - **Telegram Bot**: [@OmniStream34_bot](https://t.me/OmniStream34_bot)
 

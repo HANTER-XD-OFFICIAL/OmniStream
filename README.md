@@ -2,7 +2,7 @@
 
 <div align="center">
 
-![OmniStream Banner](https://img.shields.io/badge/OmniStream-v3.0.0--Beta-6366f1?style=for-the-badge&logo=android&logoColor=white)
+![OmniStream Banner](https://img.shields.io/badge/OmniStream-v4.0.0--Beta-6366f1?style=for-the-badge&logo=android&logoColor=white)
 [![Platform](https://img.shields.io/badge/Platform-Android_8.0+-3DDC84?style=for-the-badge&logo=android&logoColor=white)](https://android.com)
 [![Kotlin](https://img.shields.io/badge/Language-Kotlin_2.0+-7F52FF?style=for-the-badge&logo=kotlin&logoColor=white)](https://kotlinlang.org)
 [![Jetpack Compose](https://img.shields.io/badge/UI-Jetpack_Compose_M3-4285F4?style=for-the-badge&logo=jetpackcompose&logoColor=white)](https://developer.android.com/jetpack/compose)
@@ -36,11 +36,11 @@ Select your preferred platform below to start extracting and downloading media i
 > [![Open Telegram Bot](https://img.shields.io/badge/🤖_OPEN_TELEGRAM_BOT-@OmniStream34__bot_↗-0088cc?style=for-the-badge&logo=telegram&logoColor=white&labelColor=0d1117)](https://t.me/OmniStream34_bot)
 
 > [!IMPORTANT]
-> ### 📱 [Native Android Application (Pro APK v3.0.0-Beta)](https://github.com/HANTER-XD-OFFICIAL/OmniStream/releases/latest)
+> ### 📱 [Native Android Application (Pro APK v4.0.0-Beta)](https://github.com/HANTER-XD-OFFICIAL/OmniStream/releases/latest)
 > **Hardware-Accelerated Mobile Client • Built with Jetpack Compose & M3**  
 > Dedicated Android client featuring background download notifications, an AES-256 encrypted offline media vault, status bar playback controls, and an integrated media player.  
 >  
-> [![Download Android APK](https://img.shields.io/badge/⬇️_DOWNLOAD_ANDROID_APK-Direct_Release_v3.0.0--Beta_↗-00c853?style=for-the-badge&logo=android&logoColor=white&labelColor=0d1117)](https://github.com/HANTER-XD-OFFICIAL/OmniStream/releases/latest)
+> [![Download Android APK](https://img.shields.io/badge/⬇️_DOWNLOAD_ANDROID_APK-Direct_Release_v4.0.0--Beta_↗-00c853?style=for-the-badge&logo=android&logoColor=white&labelColor=0d1117)](https://github.com/HANTER-XD-OFFICIAL/OmniStream/releases/latest)
 
 <br/>
 
@@ -61,13 +61,13 @@ Select your preferred platform below to start extracting and downloading media i
 * 📏 **Real Server File Size Engine (`KB / MB / GB`)**: Probes live `HTTP HEAD` (`Content-Length`) and `Range: bytes=0-0` (`Content-Range`) headers plus native Piped/TikWM/yt-dlp/MEGA metadata to show exact file sizes without fake approximations.
 * 🗄️ **Offline Room Database**: Complete local persistence storing download history, media metadata, file paths, thumbnails, and search history.
 * 🎬 **Integrated Media Player**: Instant in-app playback with Media3 / ExoPlayer, fullscreen toggle, share sheet, and direct file management.
-* 🔄 **GitHub OTA Auto-Updater & Telegram Sync**: Automatic `v3.0.0-Beta` release tracking with in-app APK installer and optional `@OmniStream34_bot` Telegram delivery.
+* 🔄 **GitHub OTA Auto-Updater & Telegram Sync**: Automatic `v4.0.0-Beta` release tracking with in-app APK installer and optional `@OmniStream34_bot` Telegram delivery.
 
 ---
 
-## ✨ Release Changelog & What's New (`v3.0.0-Beta`)
+## ✨ Release Changelog & What's New (`v4.0.0-Beta`)
 
-### 🔥 What's New & Changed in `v3.0.0-Beta` (Latest — Build 3)
+### 🔥 What's New & Changed in `v4.0.0-Beta` (Latest — Build 4)
 * **Liquid Glass Kit UI Overhaul (True Black OLED Edition)**:
   * Enforced a pure `#000000` dark canvas across the entire app, replacing flat dark-grey containers with deep frosted translucent glass panels, subtle radial caustics, and crisp cyan/white/purple specular rims.
   * Upgraded typography hierarchy and high-contrast solid white text across all screens, welcome onboarding, storage permission modals, and developer cards.
@@ -80,8 +80,8 @@ Select your preferred platform below to start extracting and downloading media i
 * **Real File Size Verification Engine (Zero Fake Sizes)**:
   * Removed all hardcoded/synthetic file size placeholders across format extraction and quality tiers.
   * Added parallel coroutine probing (`HEAD` `Content-Length` + fallback `Range` `Content-Range`) and live `Content-Range` tracking inside `DownloadRepository`, verifying exact on-disk bytes upon completion and formatting accurately in `B / KB / MB / GB`.
-* **Ecosystem Version Synchronization (`v3.0.0-Beta`)**:
-  * Synchronized `versionName = "3.0.0-Beta"` (`versionCode = 3`) across Android Gradle, `BuildConfig`, API & Engine, Developer Hub, Welcome Dialog, Cloudflare Worker, Telegram Bot (`OmniStream_v3.0.0-Beta.apk`), GitHub Release workflow, and companion web portals.
+* **Ecosystem Version Synchronization (`v4.0.0-Beta`)**:
+  * Synchronized `versionName = "4.0.0-Beta"` (`versionCode = 4`) across Android Gradle, `BuildConfig`, API & Engine, Developer Hub, Welcome Dialog, Cloudflare Worker, Telegram Bot (`OmniStream_v4.0.0-Beta.apk`), GitHub Release workflow, and companion web portals.
 
 ### 🧱 Foundation From Earlier Releases (`v2.0.0-beta` — Build 2)
 * **21+ Platform Universal Extractor**: YouTube, Shorts, TikTok (No Watermark), Instagram Reels/Stories, Facebook, Twitter/X, Pinterest, TeraBox, MEGA, Reddit, SoundCloud, Vimeo, Dailymotion, and direct streams.
@@ -203,7 +203,7 @@ OmniStream/
 │       │   │   │   └── DownloadViewModel.kt
 │       │   │   └── MainActivity.kt
 │       │   └── res/               # Adaptive launcher icons, vector drawables, strings
-├── public/ & docs/                # Companion Web Downloader Landing Pages (v3.0.0-Beta)
+├── public/ & docs/                # Companion Web Downloader Landing Pages (v4.0.0-Beta)
 ├── server/                        # 24/7 Telegram Bot & Web API Server (bot.mjs, web_server.mjs)
 ├── cloudflare-worker.js           # Cloudflare Edge Worker Extraction API
 ├── gradle/                        # Version Catalog (libs.versions.toml)
